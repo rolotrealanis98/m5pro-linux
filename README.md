@@ -7,7 +7,7 @@ as the build and USB host. Started 2026-10-20.
 This repo holds only what was made or changed here. Upstream sources are pinned in
 [`SOURCES.md`](SOURCES.md), not vendored.
 
-## Status (2026-11-27)
+## Status (2026-12-04)
 
 **Kept current:** this section is updated with every step forward (a new daily, a feature that starts working, a test
 boot built, a PR merged). The capability ledger [`gap-map.csv`](contrib/community/gap-map.csv) was refreshed on
@@ -16,14 +16,16 @@ boot built, a PR merged). The capability ledger [`gap-map.csv`](contrib/communit
 [`contrib/omarchy-mac/INVENTORY.md`](contrib/omarchy-mac/INVENTORY.md). The capability-by-capability map is
 [`contrib/community/FULL-SUPPORT-GAP-MAP.md`](contrib/community/FULL-SUPPORT-GAP-MAP.md) (refreshed 2026-11-17).
 
-**Daily boot:** `daily-20261125-43844987.bin` (**the motion-2 daily**, promoted 2026-11-26; still the quiet and fast boot of 2026-11-23): kernel **7.3.0-g0f96ca644485**
-(the previous daily plus the accelerometer, gyroscope and ambient light sensor through the AOP; the guided check is `m5pro-motion-test`), loader **aura 1.0.0b13-gbba0d136**
-(silent, no USB host wait), the enrolled silent A/B stage 1, quiet boot arguments (`quiet loglevel=3 logo.nologo systemd.show_status=false`), a quiet
-initramfs and a blank tty1. **No text from the Apple logo to the lock screen**; power-on to the lock screen 23.6 s, a restart about 30 s
-([`contrib/pending/fast-boot/`](contrib/pending/fast-boot/)). The macOS stub is **27.3 beta (26C5035r)**. Omarchy 4.5 on the root: the stock `omarchy update` now works
-behind [`safe-update`](contrib/omarchy-mac/safe-update/)'s holds (`hyprlock` joined the held packages on 2026-11-26). Rollback: `boot.bin.prev` = `daily-20261125-16feafef.bin`
-(the previous daily); `touch /etc/m5-verbose` brings the kernel log back on screen. GPU session on **Mesa tip-hwrq6** (`fe6d47e492`, applied 2026-11-26 through
-`/etc/mesa-aurora/session.env`): glmark2 6205, and kitty and Qt load EGL without the `GLIBC_TUNABLES` workaround.
+**Daily boot:** `daily-20261203-62472004.bin` (**the daily on aurora main**, promoted 2026-12-03; still the quiet and fast boot of 2026-11-23): kernel **7.3.0-ge174b968f5b3**
+(aurora main `0c502a281195` plus 64 J716s commits: the HDMI port, HDMI/DisplayPort audio, the external display engines with modes that would need DSC withheld, and the idle parking;
+record `bench/requests/DAILY-20261203.md`), loader **aura 1.0.0b13 `j716s-next10-hdmi`** (silent, no USB host wait, hands the external display engines over), the enrolled silent A/B stage 1,
+quiet boot arguments (`quiet loglevel=3 logo.nologo systemd.show_status=false`), a quiet initramfs and a blank tty1. **No text from the Apple logo to the lock screen**; power-on to the lock
+screen 23.6 s, a restart about 30 s ([`contrib/pending/fast-boot/`](contrib/pending/fast-boot/)). The macOS stub is **27.3 beta (26C5035r)**. **Omarchy 4.6.0-rc3** on the root with a
+greetd login ([`greetd-login/`](contrib/omarchy-mac/greetd-login/)); the stock `omarchy update` works behind [`safe-update`](contrib/omarchy-mac/safe-update/)'s holds.
+Rollback: `boot.bin.prev` = `daily-20261202-22f9b569.bin` (the first daily on main); `touch /etc/m5-verbose` brings the kernel log back on screen. GPU session on **Mesa aurora-wip**
+(`afbbb02b06f` plus `c8361db832e`, `/opt/mesa-aurora-20261203-wip2` through `/etc/mesa-aurora/session.env`, [`mesa-aurora-rt-daily/`](contrib/omarchy-mac/mesa-aurora-rt-daily/)):
+Vulkan 1.4 with ray query and acceleration structures on by default; ray-tracing pipelines are off upstream. Speaker protection: speakerguardd v2 1.0.0alpha.2-20.1, which
+main's macaudio grant rule needs (#269).
 
 | Status | Area | State |
 |---|---|---|
@@ -37,7 +39,7 @@ behind [`safe-update`](contrib/omarchy-mac/safe-update/)'s holds (`hyprlock` joi
 | **Works (daily)** | Microphones | The three-capsule array as one microphone in apps. [`mic-array/`](contrib/omarchy-mac/mic-array/) |
 | **Partial (daily)** | Speakers | Protected by speakerguardd v2 with PipeWire realtime; a quiet tone plays clean. The listening test at normal volume is still to do. |
 | **Works (daily)** | Wi-Fi | The kernel trains the N1; Wi-Fi 2.4/5 GHz works, including open networks. The firmware reports no Wi-Fi 7 (EHT); 6 GHz is enabled (passive scan) but no 6 GHz network has been seen yet. The first 5 GHz association after a boot or wake sometimes fails (firmware status 352) and lands on 2.4 GHz. |
-| **Works (daily)** | Bluetooth | AirPods Pro (music, media and volume keys, and **noise control, battery and ear detection** through [`airpods-control/`](contrib/omarchy-mac/airpods-control/)); the iPhone pairs and tethers over Bluetooth (NAP). |
+| **Works (daily)** | Bluetooth | AirPods Pro (music, media and volume keys, and **noise control, battery, ear detection and the microphone** through [Pods](https://github.com/superultrainc/pods), `omarchy pkg add pods`); the iPhone pairs and tethers over Bluetooth (NAP). |
 | **Partial (daily)** | USB-C | Both front ports (left-front, right) work as USB3 hosts. The hotplug kernel fix (a port controller missing at probe, a liquid-detection state that never cleared, lost plug events) is in the daily; on 2026-11-27 a plug test on the #3280 test kernel ran 3 clean cycles on each front port, and the lost-event recovery fired once. **The left-rear port (MagSafe side) is a gap:** it showed no event at any level, because its port controller (SPMI 1-08) has no connector node in the J716s device tree and its USB controller (2aa280000) is not enabled. It is also the port the development tether (the m1n1 gadget) uses, so the daily keeps it out of host use. The boot-time re-probe service ([`usb-pd-rebind/`](contrib/omarchy-mac/usb-pd-rebind/)) stays as a belt. |
 | **Works (daily)** | Battery, power | Battery and charger, an 80 % charge limit, working power profiles (daemon 0.30-9). |
 | **Works (daily)** | Sleep | s2idle on lid close (about 4.3 W on battery). Deep sleep is built, not run. The RTC alarm cannot wake it yet (the PMU RTC has no interrupt wired; SPMI interrupts in progress). |
@@ -49,13 +51,13 @@ behind [`safe-update`](contrib/omarchy-mac/safe-update/)'s holds (`hyprlock` joi
 | **Works (daily)** | Video decode | H.264, HEVC (10-bit), VP9 and AV1 on the AVD through VA-API: ffmpeg output pixel-identical to software, mpv by default, Chrome with 0 dropped frames. [`avd-video/`](contrib/omarchy-mac/avd-video/) |
 | **Works (daily)** | DRM video | Widevine L3 in Google Chrome arm64 (its bundled CDM loads on the 16K-page kernel); the Shaka Widevine sample plays. [`widevine/`](contrib/omarchy-mac/widevine/) |
 | **In progress** | AirDrop | The N1 firmware starts AWDL and stops after about 11 s; Taildrop is the fallback for iPhone sharing. [`airdrop/`](contrib/omarchy-mac/airdrop/) |
-| **Test kernels** | Thunderbolt/USB4, external displays | Both routers bring up a TB3 link and a PCIe tunnel on a test kernel; not on the daily, so no docks or DisplayPort yet. HDMI is lined up on the newest test stack (`j716s-t2-hdmi`), and deep sleep after it (`j716s-t2-sleep`, attended). [`contrib/pending/thunderbolt/`](contrib/pending/thunderbolt/) |
+| **Works (daily)** | HDMI, USB-C displays | **HDMI** at 2560x1600@165 with hotplug and HDMI audio (ELD, ALSA card); **USB-C DisplayPort** on the left-front and right ports at up to 165 Hz uncompressed (2026-11-30). Modes that need DSC (240/260 Hz) are withheld: the external engines' firmware wants a provider clock the ADT does not describe. The internal panel stays on with an external display (lid open); lid-closed not tested. [`extdisp-chain/`](contrib/pending/extdisp-chain/) |
+| **Partial** | Thunderbolt/USB4 | The left-front router tunnels PCIe and USB3 to a Thunderbolt 4 dock (CalDigit Element Hub, 20 Gb/s x 2) and survives an unplug/replug (2026-11-30, on #3696's DT). DisplayPort over USB4 not tested. [`contrib/pending/thunderbolt/`](contrib/pending/thunderbolt/) |
 | **Prepared** | SD card reader | The GL9755 reader on PCIe port 1: device tree node, SD power line, reset pin and DART, plus the PCI SDHCI driver (branch `j716s-sdxc`, DTBs compile). Link tunables are copied from the J714s/K116s; one self-reverting boot checks it. |
 | **Works (daily)** | Fan control | The J716s device tree gives both fans a manual target ([aurora-silicon/linux#3281](https://github.com/aurora-silicon/linux/pull/3281)): `fan1/2_target` are writable, the SMC takes the target and hands the fan back on 0. The driver enforces a 120 s lease and a 90 C guard (fans at maximum, released at 80 C). `m5pro-fan-lead` is installed and runs the fans ahead of the die heat on AC in the performance profile; the `m5pro-fan` command and menu row are built, not installed. [`fan-lead/`](contrib/omarchy-mac/fan-lead/), [`fan-control/`](contrib/omarchy-mac/fan-control/) |
 
 **Test boots:** 2026-11-23 `pmu-edac1` (the CPU PMU counts on both core types, EDAC monitors 12 + 23 error sources with no errors, the AES engine times out at probe) and
-`gpupm-observed` (macOS's GPU power values: +8.5 % glmark at the same idle power). 2026-11-27: the #3280 plug test (above). **Waiting for hardware or the owner:** HDMI with HDMI audio
-(`extdisp-chain`, needs an HDMI display), the encrypted-root unlock (`encryption-2`; the scratch-file test passed on 2026-11-23), the first Proton game. AirDrop is being rebuilt on the
+`gpupm-observed` (macOS's GPU power values: +8.5 % glmark at the same idle power). 2026-11-27: the #3280 plug test (above). **Waiting for hardware or the owner:** the encrypted-root unlock (`encryption-2`; the scratch-file test passed on 2026-11-23), the first Proton game. AirDrop is being rebuilt on the
 daily kernel. Distribution work in progress: package recipes and an `m5pro-boot` CLI ([`contrib/distro/`](contrib/distro/)), and omarchy-mac-installer support for the J716s (simulation only).
 
 **Upstream** (`aurora-silicon/linux`): merged #1082, #1083, #1084, #1152, #1160, #1167 (the J716s device tree), #1174, #1182, #1183, #1240, #1241, #1242. **Opened on 2026-11-26/27:**
