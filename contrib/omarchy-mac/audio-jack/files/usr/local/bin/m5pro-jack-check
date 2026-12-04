@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# m5pro-jack-check: the 3.5 mm jack on the J716s, read-only. Run it as the desktop user (it talks to PipeWire).
+#   m5pro-jack-check           one report: jack switches, ACP ports, default sink/source, codec lines
+#   m5pro-jack-check --watch   prints a line each time any of those changes (plug, unplug, headset): run it during the plug test
+# It plays nothing and sets nothing. Never raise the volume for the first plug: the test needs none.
+set -u
+CARD=AppleJ716
+sw() { amixer -c $CARD cget "iface=CARD,name='$1'" 2>/dev/null | sed -n 's/^ *: values=//p' | head -1; }
+state() {
+  printf 'HeadphoneJack=%s HeadsetMicJack=%s | ' "$(sw 'Headphone Jack')" "$(sw 'Headset Mic Jack')"
+  printf 'default-sink=%s default-source=%s | ' "$(pactl get-default-sink 2>/dev/null)" "$(pactl get-default-source 2>/dev/null)"
+  pactl list cards 2>/dev/null | awk '/Name: alsa_card.platform-sound/{c=1} c&&/Active Profile/{p=$3} c&&/Headphones: Headphones/{h=($0 ~ /not available/)?"no":"yes"} c&&/Headset: Headset Microphone/{m=($0 ~ /not available/)?"no":"yes"} c&&/^Card #/&&seen{c=0} /Name: alsa_card.platform-sound/{seen=1} END{printf "profile=%s hp-port=%s mic-port=%s",p,h,m}'
+  echo
+}
+if [ "${1:-}" = --watch ]; then
+  last=; echo "watching (Ctrl-C to stop); plug, wait 5 s, unplug"
+  while :; do s=$(state); [ "$s" != "$last" ] && { printf '%s  %s\n' "$(date +%T.%N | cut -c1-12)" "$s"; last=$s; }; sleep 0.3; done
+fi
+echo "== switches (iface CARD, card $CARD)"; amixer -c $CARD controls 2>/dev/null | grep -i -E "jack|headphone|headset" | sed 's/^/   /'
+echo "== state"; state | sed 's/ | /\n   /g; s/^/   /'
+echo "== input switch devices"; grep -B1 -A6 -i "jack" /proc/bus/input/devices | grep -E "Name|Handlers|SW=" | sed 's/^/   /'
+echo "== sinks / sources (short)"; pactl list short sinks | sed 's/^/   /'; pactl list short sources | grep -v monitor | sed 's/^/   /'
+echo "== codec lines"; dmesg 2>/dev/null | grep -i -E "cs42l84|headphone jack|headset" | tail -5 | sed 's/^/   /'
+echo "== what the codec driver does not expose"; amixer -c $CARD controls 2>/dev/null | grep -i -E "impedance|high.?imp" | sed 's/^/   /' || true
+[ -z "$(amixer -c $CARD controls 2>/dev/null | grep -i -E 'impedance|high.?imp')" ] && echo "   no impedance or high-impedance control: the driver does not expose them (known gap)"

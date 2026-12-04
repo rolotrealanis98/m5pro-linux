@@ -1,0 +1,33 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Summary for m5pro-gamebench: frame cadence from wl_surface.commit of the busiest surface, sensor means/max.
+import re, sys, statistics as st
+out, name, t0, t1, skip = sys.argv[1], sys.argv[2], float(sys.argv[3]), float(sys.argv[4]), float(sys.argv[5])
+commits = {}
+rx = re.compile(r'^\[(\d+):(\d+):(\d+)\.(\d+)\] \{[^}]*\}\s+-> (wl_surface#\d+)\.commit\(\)')
+for line in open(f'{out}/{name}.wl', errors='replace'):
+    m = rx.match(line)
+    if m:
+        h, mi, se, us = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+        commits.setdefault(m.group(5), []).append(((h * 60 + mi) * 60 + se) * 1000 + us / 1000.0)  # ms
+ts = max(commits.values(), key=len) if commits else []
+res = {}
+if len(ts) > 20:
+    ts = [t for t in ts if t >= ts[0] + skip * 1000]
+    ts = [t for i, t in enumerate(ts) if i == 0 or t - ts[i - 1] > 0.5]  # a commit pair inside 0.5 ms is one frame (Mesa WSI)
+    dt = [b - a for a, b in zip(ts, ts[1:])]
+    s = sorted(dt)
+    n = len(s)
+    def pct(p): return s[min(n - 1, int(p * n))]
+    span = (ts[-1] - ts[0]) / 1000.0
+    res.update(frames=n + 1, secs=round(span, 1), avg=round(n / span, 1), low1=round(1000 / pct(0.99), 1),
+               low01=round(1000 / pct(0.999), 1), p50_ms=round(pct(0.5), 2), p99_ms=round(pct(0.99), 2),
+               max_ms=round(s[-1], 1), jitter_ms=round(st.pstdev(dt), 2))
+rows = [l.strip().split(',') for l in open(f'{out}/{name}.csv')][1:]
+rows = [r for r in rows if len(r) == 9 and t0 + skip <= float(r[0]) <= t1]
+if rows:
+    col = lambda i: [float(r[i]) for r in rows]
+    res.update(die_max=max(col(1)), die_end=col(1)[-1], fan_max=int(max(max(col(2)), max(col(3)))), sys_w=round(st.mean(col(4)), 1),
+               gpu_w=round(st.mean(col(6)) / 1000, 1), gpu_w_max=round(max(col(6)) / 1000, 1), budget_min_w=round(min(col(7)) / 1000, 1),
+               budget_end_w=round(col(7)[-1] / 1000, 1), profile=rows[0][8])
+print(name, ' '.join(f'{k}={v}' for k, v in res.items()))

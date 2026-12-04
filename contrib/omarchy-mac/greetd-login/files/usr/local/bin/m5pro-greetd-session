@@ -1,0 +1,7 @@
+#!/bin/bash
+# The desktop session greetd starts on the M5 Pro, as autologin at boot and from the login screen.
+# It runs the tty2 launcher (~/.local/bin/hypr-session: the Aurora Mesa GPU session after the DCP wait,
+# the software session if that fails) instead of Omarchy's login-session (plain uwsm Hyprland, which
+# knows neither). A login shell gives it the PATH and Omarchy environment the tty2 login had; the
+# launcher's output goes to the journal (journalctl -t m5pro-session) as login-session's does.
+exec bash -lc 'exec systemd-cat --identifier=m5pro-session "$HOME/.local/bin/hypr-session"'

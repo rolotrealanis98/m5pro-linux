@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# m5pro-power-check: do the power profiles really change anything on this Mac?
+#   m5pro-power-check            read-only report: daemon, drivers, platform profile, per-policy cap and governor, battery, charge limit
+#   m5pro-power-check --cycle    attended: switches power-saver, balanced, performance through powerprofilesctl (never sysfs),
+#                                loads all CPUs for 8 s in each and reports the highest clock seen, then puts the old profile back
+#   m5pro-power-check --cycle --quick    the same without the CPU load (caps and governors only)
+# Exit 0 = every check passed (or report mode), 1 = a profile changed nothing, 2 = usage.
+set -u
+CPU=/sys/devices/system/cpu/cpufreq
+PP=/sys/class/platform-profile
+mode=report; load=1
+for a in "$@"; do
+  case $a in
+    --cycle) mode=cycle;;
+    --quick) load=0;;
+    -h|--help) sed -n '2,9p' "$0"; exit 0;;
+    *) echo "unknown option $a" >&2; exit 2;;
+  esac
+done
+command -v powerprofilesctl >/dev/null || { echo "powerprofilesctl missing" >&2; exit 2; }
+
+rd() { cat "$1" 2>/dev/null || echo "-"; }
+policies() { ls -d $CPU/policy* 2>/dev/null; }
+maxfreqs() { for p in $(policies); do printf '%s=%s ' "$(basename "$p")" "$(rd "$p/scaling_max_freq")"; done; echo; }
+govs() { for p in $(policies); do printf '%s=%s ' "$(basename "$p")" "$(rd "$p/scaling_governor")"; done; echo; }
+plat() { for d in $PP/platform-profile-*; do [ -e "$d/profile" ] && printf '%s(%s)=%s ' "$(basename "$d")" "$(rd "$d/name")" "$(rd "$d/profile")"; done; echo; }
+
+report() {
+  echo "== daemon"; systemctl is-active power-profiles-daemon
+  powerprofilesctl list | sed 's/^/   /'
+  echo "== platform profile class (kernel):  $(plat)"
+  [ -e /sys/firmware/acpi/platform_profile ] && echo "   ACPI platform_profile: $(rd /sys/firmware/acpi/platform_profile)"
+  echo "== cpufreq now"
+  echo "   max  $(maxfreqs)"
+  echo "   gov  $(govs)"
+  for p in $(policies); do echo "   $(basename "$p") table top: $(tr ' ' '\n' < "$p/scaling_available_frequencies" 2>/dev/null | sort -n | tail -1)  cpuinfo_max: $(rd "$p/cpuinfo_max_freq")"; done
+  echo "== battery"
+  B=/sys/class/power_supply/macsmc-battery
+  echo "   $(rd $B/capacity) %, $(rd $B/status), limit $(rd $B/charge_control_end_threshold)/start $(rd $B/charge_control_start_threshold)"
+  command -v m5pro-charge-limit >/dev/null && m5pro-charge-limit status | sed 's/^/   /'
+}
+
+if [ $mode = report ]; then report; exit 0; fi
+
+# ---- cycle ----
+orig=$(powerprofilesctl get)
+trap 'powerprofilesctl set "$orig" >/dev/null 2>&1; echo "restored: $(powerprofilesctl get)"' EXIT
+fail=0
+declare -A MAXSUM
+topsum() { local s=0 v; for p in $(policies); do v=$(rd "$p/scaling_max_freq"); [[ $v =~ ^[0-9]+$ ]] && s=$((s+v)); done; echo $s; }
+peak() { # highest scaling_cur_freq seen on any policy during an N-second all-core load
+  local secs=$1 best=0 v i pids=() end
+  for i in $(seq "$(nproc)"); do (timeout "$secs" sh -c 'while :; do :; done') & pids+=($!); done
+  end=$((SECONDS+secs))
+  while [ $SECONDS -lt $end ]; do
+    sleep 0.5
+    for p in $(policies); do v=$(rd "$p/scaling_cur_freq"); [[ $v =~ ^[0-9]+$ ]] && [ "$v" -gt "$best" ] && best=$v; done
+  done
+  wait "${pids[@]}" 2>/dev/null
+  echo "$best"
+}
+echo "original profile: $orig"
+for prof in power-saver balanced performance; do
+  if ! powerprofilesctl list | grep -q " $prof:"; then echo "[$prof] not offered by the daemon: FAIL"; fail=1; continue; fi
+  powerprofilesctl set "$prof" || { echo "[$prof] set failed"; fail=1; continue; }
+  sleep 2
+  s=$(topsum); MAXSUM[$prof]=$s
+  line="[$prof] platform: $(plat)"
+  echo "$line"; echo "   max $(maxfreqs)"; echo "   gov $(govs)"
+  if [ $load = 1 ]; then echo "   highest clock under 8 s all-core load: $(peak 8) kHz"; fi
+done
+echo "== verdict"
+ps=${MAXSUM[power-saver]:-0}; bal=${MAXSUM[balanced]:-0}; pf=${MAXSUM[performance]:-0}
+if [ "$ps" -lt "$bal" ]; then echo "PASS power-saver caps the clock (sum of policy caps $ps < balanced $bal)"; else echo "FAIL power-saver changed no cap ($ps vs $bal)"; fail=1; fi
+if [ "$pf" -ge "$bal" ]; then echo "PASS performance is not capped ($pf >= $bal)"; else echo "FAIL performance is below balanced"; fail=1; fi
+exit $fail

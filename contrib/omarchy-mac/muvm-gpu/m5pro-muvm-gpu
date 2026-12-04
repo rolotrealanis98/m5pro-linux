@@ -1,0 +1,52 @@
+#!/bin/bash
+# m5pro-muvm-gpu [muvm options] [--] CMD [ARGS...]
+# muvm with the Apple GPU inside the guest on the J716s (aurora DRM driver).
+#   Native (aarch64) processes: Borealis Vulkan over the asahi DRM native context, GL on top of it (zink) or asahi GL.
+#   x86 processes under FEX: M5PRO_MUVM_X86 = venus (the FEX rootfs's stock x86 Venus ICD; drm+venus mode only)
+#                            or native (an x86_64 Borealis build over the native context, M5PRO_MUVM_X86_MESA).
+# M5PRO_MUVM_GPU_MODE = drm+venus (default) | drm | venus | software
+# M5PRO_MUVM_GL = zink (default: GL on Vulkan in the guest, so x86 GL never reaches the rootfs's upstream asahi
+#                 driver, which does not support the M5) | asahi (native asahi GL for aarch64 processes only)
+# The Mesa tree is the desktop session's (read from /etc/mesa-aurora/session.env, never written).
+set -euo pipefail
+VIRGL=${M5PRO_MUVM_VIRGL:-/opt/virglrenderer-aurora-20261125b}
+MUVM=${M5PRO_MUVM_BIN:-/opt/muvm-gpu-20261125/bin/muvm}
+VENUS_A64=/opt/venus-guest-20261125/virtio_icd.aarch64.json
+VENUS_X86=/usr/share/vulkan/icd.d/virtio_icd.json   # FEX resolves this inside the x86 rootfs
+X86_MESA=${M5PRO_MUVM_X86_MESA:-/opt/mesa-aurora-x86_64-20261125-tip-hwrq4b}
+X86=${M5PRO_MUVM_X86:-venus}
+MODE=${M5PRO_MUVM_GPU_MODE:-drm+venus}
+SESSION_ENV=/etc/mesa-aurora/session.env
+
+MESA=${M5PRO_MUVM_MESA:-$(sed -n 's#^LD_LIBRARY_PATH=\(/opt/[^:]*\)/lib.*#\1#p' "$SESSION_ENV" 2>/dev/null | head -1)}
+[ -n "$MESA" ] && [ -d "$MESA/lib" ] || { echo "m5pro-muvm-gpu: no Mesa tree (set M5PRO_MUVM_MESA)" >&2; exit 1; }
+ASAHI_ICD=$MESA/share/vulkan/icd.d/asahi_icd.aarch64.json
+
+GL=${M5PRO_MUVM_GL:-zink}
+case $MODE in venus) GL=zink ;; software) GL=llvmpipe ;; esac
+
+X86_ICD=$VENUS_X86
+[ "$X86" = native ] && X86_ICD=$X86_MESA/share/vulkan/icd.d/asahi_icd.x86_64.json
+case $MODE in
+  drm+venus) vk=$ASAHI_ICD:$X86_ICD ;;
+  drm)       vk=$ASAHI_ICD; [ "$X86" = native ] && vk=$vk:$X86_ICD ;;
+  venus)     vk=$VENUS_A64:$VENUS_X86 ;;
+  software)  vk= ;;
+  *) echo "m5pro-muvm-gpu: unknown M5PRO_MUVM_GPU_MODE=$MODE" >&2; exit 2 ;;
+esac
+
+guest=(-e "VK_ICD_FILENAMES=$vk" -e "VK_DRIVER_FILES=$vk"
+       -e "__EGL_VENDOR_LIBRARY_FILENAMES=$MESA/share/glvnd/egl_vendor.d/50_aurora.json"
+       -e "__GLX_VENDOR_LIBRARY_NAME=aurora" -e "GBM_BACKENDS_PATH=$MESA/lib/gbm"
+       -e "MESA_LOADER_DRIVER_OVERRIDE=$GL")
+# The driver switches the session uses (ASAHI_*), passed to the guest driver as they are.
+while IFS= read -r kv; do guest+=(-e "$kv"); done < <(grep -E '^ASAHI_[A-Z0-9_]+=' "$SESSION_ENV" 2>/dev/null || true)
+
+# Host side (libkrun's virglrenderer and the Venus render server) and guest side (muvm forwards these) both need them.
+export LD_LIBRARY_PATH=$VIRGL/lib:$MESA/lib
+export LIBGL_DRIVERS_PATH=$MESA/lib/dri
+export VK_ICD_FILENAMES=$ASAHI_ICD VK_DRIVER_FILES=$ASAHI_ICD   # host render server: Borealis
+export DISPLAY=${DISPLAY:-:0}                                  # muvm bridges X11 only when DISPLAY is set
+export PATH=$(dirname "$MUVM"):$PATH                           # matching muvm-guest
+
+exec "$MUVM" --gpu-mode "$MODE" "${guest[@]}" "$@"

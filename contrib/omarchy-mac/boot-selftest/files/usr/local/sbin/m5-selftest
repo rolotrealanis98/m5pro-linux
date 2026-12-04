@@ -2,16 +2,32 @@
 # m5pro-linux self-revert: a payload booted with m5.selftest=1 must reach the network
 # within 90 s, or it is replaced by boot.bin.prev and the machine reboots.
 sleep 90
-if ip route get 1.1.1.1 >/dev/null 2>&1 && ping -c1 -W3 1.1.1.1 >/dev/null 2>&1; then
-    logger -t m5-selftest "network OK, keeping this payload"; exit 0
-fi
+# One lost ping must not revert a working payload (seen 2026-11-24: Wi-Fi up, Internet path at 15 % loss, reverted).
+# Any reply from the gateway or either public address within 60 s counts as up.
+for try in $(seq 12); do
+    gw=$(ip route show default 2>/dev/null | awk '/default/ {print $3; exit}')
+    for t in $gw 1.1.1.1 8.8.8.8; do
+        if ping -c1 -W3 "$t" >/dev/null 2>&1; then
+            logger -t m5-selftest "network OK ($t, try $try), keeping this payload"; exit 0
+        fi
+    done
+    sleep 2
+done
 mountpoint -q /boot || mount /dev/nvme0n1p4 /boot
+# The ESP is mounted read-only (fstab ro + automount since the 2026-11-23 silent boot): make it writable first,
+# or the revert below fails and the machine reboots into the same failing payload (seen 2026-11-24 with next10).
+if ! mount -o remount,rw /boot || ! touch /boot/r1-logs/.rw-probe; then
+    logger -t m5-selftest "network down and /boot is not writable: cannot revert; staying up for inspection"
+    exit 1
+fi
+rm -f /boot/r1-logs/.rw-probe
 G=/boot/r1-logs/.reverted-once
 if [ -e "$G" ]; then
     logger -t m5-selftest "network down again after a revert: NOT reverting a second time (guard $G); staying up for inspection"
-    D=/boot/r1-logs/selftest-$(date +%Y%m%d-%H%M)-noloop; mkdir -p "$D"; dmesg > "$D/dmesg.txt"; ip -br link > "$D/links.txt"; sync; exit 0
+    D=/boot/r1-logs/selftest-$(date +%Y%m%d-%H%M)-noloop; mkdir -p "$D"; dmesg > "$D/dmesg.txt"; ip -br link > "$D/links.txt"; sync
+    mount -o remount,ro /boot; exit 0
 fi
-touch "$G"
+touch "$G" || { logger -t m5-selftest "cannot write the revert guard $G: not reverting (would loop)"; exit 1; }
 D=/boot/r1-logs/selftest-$(date +%Y%m%d-%H%M); mkdir -p "$D"
 dmesg > "$D/dmesg.txt"; journalctl -b --no-pager > "$D/journal.txt" 2>&1; ip -br link > "$D/links.txt"
 ls /sys/bus/usb/devices > "$D/usb-devices.txt" 2>&1; cat /proc/cmdline > "$D/cmdline.txt"

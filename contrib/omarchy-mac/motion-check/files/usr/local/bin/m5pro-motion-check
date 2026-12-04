@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# m5pro-motion-check: read-only. Does the J716s expose an accelerometer, gyroscope and lid angle through IIO, and is the userspace ready?
+set -u
+AOP=/proc/device-tree/soc@200000000/aop@290c00000
+IIO=/sys/bus/iio/devices
+rc=0
+ok() { echo "PASS  $*"; }; no() { echo "MISS  $*"; rc=1; }
+echo "== iio devices"
+for d in $IIO/iio:device*; do [ -e "$d/name" ] && echo "   $(basename "$d"): $(cat "$d/name")"; done
+echo "== devicetree children of the AOP (a driver binds only to a node)"
+for n in als las accel gyro; do [ -d "$AOP/$n" ] && ok "dt node $n: $(tr -d '\0' < "$AOP/$n/compatible" | head -c 80)" || no "dt node $n absent"; done
+for n in accel gyro; do [ -d "$AOP/$n" ] && { for p in $(ls "$AOP/$n" | grep -i -E 'calib|matrix'); do echo "   $n/$p: $(wc -c < "$AOP/$n/$p") bytes"; done; }; done
+echo "== AOP services announced (platform devices) and their drivers"
+for d in /sys/bus/platform/devices/{accel,gyro,devmotion6,als,las,als-temp}.*; do
+  [ -e "$d" ] || continue; drv=$(readlink "$d/driver" 2>/dev/null)
+  if [ -n "$drv" ]; then echo "   $(basename "$d"): driver $(basename "$drv")"; else echo "   $(basename "$d"): NO DRIVER ($(cat "$d/modalias"))"; fi; done
+echo "== drivers"
+for m in aop_als aop_las aop_motion aop_devmotion aop_temp; do
+  if lsmod | grep -q "^$m "; then echo "   $m: loaded"; elif modinfo "$m" >/dev/null 2>&1; then echo "   $m: built as a module, not loaded"; else echo "   $m: not in this kernel"; fi; done
+echo "== readings"
+for d in $IIO/iio:device*; do
+  case $(cat "$d/name" 2>/dev/null) in
+    aop-sensors-las) a=$(cat $d/in_angl_raw); s=$(cat $d/in_angl_scale); awk -v a=$a -v s=$s 'BEGIN{d=a*s*180/3.14159265; printf "   lid angle: %d raw x %.5f = %.1f deg%s\n",a,s,d,(d>=0&&d<=360?"":" (out of range)")}'; ok "lid angle";;
+    aop-sensors-als) echo "   light: $(cat $d/in_illuminance_input 2>/dev/null) lux, $(cat $d/in_colortemp_input 2>/dev/null) K";;
+    *accel*) x=$(cat $d/in_accel_x_raw 2>/dev/null); y=$(cat $d/in_accel_y_raw 2>/dev/null); z=$(cat $d/in_accel_z_raw 2>/dev/null); sc=$(cat $d/in_accel_scale 2>/dev/null || echo 1)
+             awk -v x=$x -v y=$y -v z=$z -v s=$sc 'BEGIN{m=sqrt(x*x+y*y+z*z)*s; printf "   accel: x=%s y=%s z=%s raw, |a| = %.2f m/s^2 (rest = 9.81, %.2f g)\n",x,y,z,m,m/9.81}'; ok "accelerometer";;
+    *gyro*)  echo "   gyro: x=$(cat $d/in_anglvel_x_raw) y=$(cat $d/in_anglvel_y_raw) z=$(cat $d/in_anglvel_z_raw) raw (near 0 at rest)"; ok "gyroscope";;
+  esac
+done
+ls $IIO | grep -q . && { ls $IIO/*/name | xargs grep -l -i accel >/dev/null 2>&1 || no "no accelerometer IIO device"; ls $IIO/*/name | xargs grep -l -i gyro >/dev/null 2>&1 || no "no gyroscope IIO device"; }
+echo "== userspace"
+pacman -Q iio-sensor-proxy 2>/dev/null || echo "   iio-sensor-proxy not installed (extra repo; worth installing only once an accelerometer shows above)"
+systemctl is-active iio-sensor-proxy 2>&1 | sed 's/^/   service: /'
+exit $rc

@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# m5pro-wifi-backend-audit: read-only. Which Wi-Fi backend runs on this Mac, and does Omarchy's Apple rule fit the N1?
+# Prints no SSID, BSSID or MAC. Run as root for the wpa_cli lines (without root they are skipped).
+set -u
+ok() { printf 'PASS  %s\n' "$*"; }
+bad() { printf 'FAIL  %s\n' "$*"; rc=1; }
+info() { printf '      %s\n' "$*"; }
+rc=0
+echo "== stack"
+nm_be=$(NetworkManager --print-config 2>/dev/null | sed -n 's/^# *wifi.backend=//p;s/^wifi.backend=//p' | head -1)
+info "NetworkManager wifi.backend: ${nm_be:-default (wpa_supplicant)}"
+for u in NetworkManager wpa_supplicant iwd systemd-networkd; do info "$u: active=$(systemctl is-active $u 2>&1) enabled=$(systemctl is-enabled $u 2>&1)"; done
+[ "$(systemctl is-active iwd)" = active ] && bad "iwd is running next to NetworkManager's wpa_supplicant (two supplicants fight over wlan0)" || ok "iwd is not running"
+[ "$(systemctl is-active wpa_supplicant)" = active ] && ok "wpa_supplicant runs (D-Bus activated by NetworkManager)" || bad "wpa_supplicant is not running"
+echo "== driver"
+drv=$(basename "$(readlink /sys/class/net/wlan0/device/driver 2>/dev/null)" 2>/dev/null)
+info "wlan0 driver: ${drv:-none}"
+case $drv in brcmfmac*) bad "brcmfmac: Omarchy's feature_disable rule is for Intel-era Macs, not this one";; *) ok "not brcmfmac, so Omarchy's brcmfmac firmware-supplicant quirk (skipped on Apple Silicon by omarchy-hw-aarch64-apple) never applies";; esac
+[ -e /etc/modprobe.d/brcmfmac.conf ] && bad "/etc/modprobe.d/brcmfmac.conf exists (the quirk file)" || ok "no brcmfmac.conf quirk file"
+echo "== what the N1 driver exposes to the supplicant"
+if command -v iw >/dev/null; then
+  phy=$(iw dev wlan0 info 2>/dev/null | sed -n 's/^\twiphy //p'); phy=phy${phy:-0}
+  iw "$phy" info 2>/dev/null | grep -E '^\s+\* (connect|authenticate|associate)$|4WAY_HANDSHAKE_STA_PSK|SAE_OFFLOAD|FILS|OWE' | sed 's/^\s*/      /'
+  if iw "$phy" info 2>/dev/null | grep -q '\* authenticate'; then info "has authenticate+associate: iwd could drive it"; else ok "connect-only driver (no authenticate/associate command): the firmware does the handshake through nl80211 connect, the path NetworkManager's wpa_supplicant already drives (WPA3-SAE works here); iwd on this driver is untested"; fi
+fi
+echo "== live link (no names)"
+if [ "$(id -u)" = 0 ] && command -v wpa_cli >/dev/null; then
+  wpa_cli -i wlan0 status 2>/dev/null | grep -E '^(wpa_state|key_mgmt|pairwise_cipher|group_cipher|mgmt_group_cipher|pmf|freq)=' | sed 's/^/      /'
+fi
+command -v iw >/dev/null && iw dev wlan0 link 2>/dev/null | grep -E 'freq|signal|bitrate' | sed 's/^\s*/      /'
+echo "== journal, this boot"
+journalctl -b -u wpa_supplicant -u NetworkManager --no-pager 2>/dev/null | grep -i -E 'CTRL-EVENT-(DISCONNECTED|ASSOC-REJECT|AUTH-REJECT|SSID-TEMP-DISABLED)|4-Way|WRONG_KEY' | sed 's/[0-9a-f]\{2\}\(:[0-9a-f]\{2\}\)\{5\}/XX:XX/g' | tail -5 | sed 's/^/      /'
+echo "== verdict"; [ $rc = 0 ] && echo "backend rule holds: NetworkManager + wpa_supplicant, iwd off" || echo "see FAIL lines"
+exit $rc

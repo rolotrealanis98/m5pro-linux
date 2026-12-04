@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# m5pro-mc-check: Mission Control (quickshell instance in ~/.config/quickshell/mission-control) and its live window pictures.
+#   m5pro-mc-check             read-only: service, GPU renderer, layer surfaces, how many windows have a captured picture
+#   m5pro-mc-check --open      attended: opens the overview, waits, reports capture counts and frame timings, saves a screenshot, closes it
+# Run as the desktop user inside the Hyprland session (a terminal in it, or over SSH with XDG_RUNTIME_DIR and HYPRLAND_INSTANCE_SIGNATURE set).
+set -u
+export LC_ALL=C.UTF-8
+QS="qs -p $HOME/.config/quickshell/mission-control"
+: "${XDG_RUNTIME_DIR:=/run/user/$(id -u)}"; export XDG_RUNTIME_DIR
+[ -z "${WAYLAND_DISPLAY:-}" ] && export WAYLAND_DISPLAY=$(basename "$(ls $XDG_RUNTIME_DIR/wayland-[0-9] 2>/dev/null | head -1)")
+[ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" ] && export HYPRLAND_INSTANCE_SIGNATURE=$(ls "$XDG_RUNTIME_DIR/hypr" 2>/dev/null | head -1)
+st() { $QS ipc call mc status 2>/dev/null; }
+show() { echo "$1" | jq -r '"gpu=\(.gpu) mapped=\(.mapped) windows=\(.windows) captured=\(.captured) readyWaitMs=\(.readyWaitMs) lastAnimation=\(.lastAnimation.frames) frames avg \(.lastAnimation.avgMs) ms max \(.lastAnimation.maxMs) ms"'; }
+echo "service: $(systemctl --user is-active mission-control) / $(systemctl --user is-enabled mission-control)"
+echo "layers: $(hyprctl layers 2>/dev/null | grep -o 'namespace: mission-control[a-z-]*' | sort -u | tr '\n' ' ')"
+s=$(st); [ -n "$s" ] || { echo "FAIL no answer from the overlay's IPC"; exit 1; }
+show "$s"
+gpu=$(echo "$s" | jq -r .gpu); [ "$gpu" = true ] && echo "PASS overlay renders on the GPU" || echo "FAIL overlay is on the software renderer"
+[ "${1:-}" = --open ] || exit 0
+out=${2:-$HOME/mc-check-$(date +%H%M%S).png}
+hyprctl dispatch 'hl.dsp.global("mission-control:toggle")' >/dev/null; sleep 2
+s=$(st); show "$s"
+w=$(echo "$s" | jq -r .windows); c=$(echo "$s" | jq -r .captured)
+command -v grim >/dev/null && grim "$out" && echo "screenshot: $out"
+hyprctl dispatch 'hl.dsp.global("mission-control:toggle")' >/dev/null; sleep 1; show "$(st)"
+[ "$c" -ge "$w" ] 2>/dev/null && echo "PASS every window ($w) has a screencopy frame ($c)" || echo "FAIL only $c of $w windows have a frame"
+echo "Owner: the screenshot (or your eyes) must show real window pictures on the stage and in the workspace strip, not grey cards or icons."
+dmesg 2>/dev/null | grep -c 'GPU work of a client failed' | sed 's/^/GPU client faults in dmesg: /'

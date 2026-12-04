@@ -1,0 +1,22 @@
+[Unit]
+Description=J716s fan lead: fans ahead of the SoC and CPU die heat on AC in the performance profile
+# Needs the j716s-fan-control kernel (hwmon fan*_target with lease and guard); without it the targets are read-only
+# and the loop only reports.
+ConditionPathExists=/sys/module/macsmc_hwmon/parameters/fan_lease_s
+After=power-profiles-daemon.service
+
+[Service]
+ExecStart=/usr/local/sbin/m5pro-fan-lead run
+Restart=on-failure
+RestartSec=10
+# A stop or a crash hands the fans back (the tool writes 0; the kernel lease does it within 120 s at worst).
+KillSignal=SIGTERM
+TimeoutStopSec=10
+ProtectSystem=strict
+ReadWritePaths=/sys/class/hwmon /sys/devices
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

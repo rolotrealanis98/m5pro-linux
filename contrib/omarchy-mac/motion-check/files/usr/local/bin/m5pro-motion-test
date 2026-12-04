@@ -1,0 +1,292 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""m5pro-motion-test: live accelerometer / gyroscope view with guided checks (GTK 4).
+
+Reads the AOP motion IIO devices (aop-sensors-accel, aop-sensors-gyro) from sysfs at 20 Hz, shows the values, a bubble
+level and a list of steps that pass on their own when the MacBook is moved as asked. Results go to
+~/.cache/m5pro-motion-test.json (and a live line per second to ~/.cache/m5pro-motion-test.log) so they can be read remotely.
+
+Sign convention: the J716s firmware reports the gravity vector (flat on a desk: z = -9.8 m/s^2); Linux IIO expects the
+reaction (flat: z = +9.8). The aop_motion driver negates the T6050 accelerometer (wip/j716s-motion-on-daily-20261125, measured
+2026-11-25: raw flat z -9.65, back edge lifted y -7.4, right side lifted x -4.8), so this app shows the values as read. It needs
+a kernel with that fix: on an older one the accelerometer reads upside down here (flat z about -9.8).
+"""
+import json
+import math
+import os
+import time
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, GLib, Gtk  # noqa: E402
+
+IIO = "/sys/bus/iio/devices"
+G = 9.80665
+CACHE = os.path.expanduser("~/.cache")
+RESULT = os.path.join(CACHE, "m5pro-motion-test.json")
+LOG = os.path.join(CACHE, "m5pro-motion-test.log")
+
+
+def find(name):
+    for d in sorted(os.listdir(IIO)):
+        try:
+            with open(os.path.join(IIO, d, "name")) as f:
+                if f.read().strip() == name:
+                    return os.path.join(IIO, d)
+        except OSError:
+            pass
+    return None
+
+
+def read_num(path):
+    with open(path) as f:
+        return float(f.read().strip())
+
+
+class Sensor:
+    def __init__(self, name, prefix):
+        self.dir = find(name)
+        self.prefix = prefix
+        self.scale = read_num(os.path.join(self.dir, f"in_{prefix}_scale")) if self.dir else 0.0
+
+    def read(self):
+        if not self.dir:
+            return None
+        try:
+            return [read_num(os.path.join(self.dir, f"in_{self.prefix}_{a}_raw")) * self.scale for a in "xyz"]
+        except OSError:
+            return None
+
+
+# Each step: title, instruction, check(acc_linux, gyro_deg) -> bool, what to record.
+STEPS = [
+    ("Flat", "Leave the MacBook flat on the desk, lid open.",
+     lambda a, g: abs(a[2] - G) < 1.5 and abs(a[0]) < 1.5 and abs(a[1]) < 1.5),
+    ("Back edge up", "Lift the back (hinge side) so the keyboard tilts toward you, about 45 degrees. Hold it.",
+     lambda a, g: a[1] > 4.0),
+    ("Right side up", "Put it down, then lift the right side (left edge stays on the desk). Hold it.",
+     lambda a, g: a[0] > 4.0),
+    ("Flat again", "Put it back down flat.",
+     lambda a, g: abs(a[2] - G) < 1.5 and abs(a[0]) < 1.5 and abs(a[1]) < 1.5),
+    ("Turn left", "Turn it counter-clockwise on the desk (seen from above), a quarter turn, at a steady pace.",
+     lambda a, g: abs(g[2]) > 30.0),
+    ("Turn right", "Now turn it clockwise back.",
+     lambda a, g: abs(g[2]) > 30.0),
+    ("Tip toward you", "Quickly lift the back edge up and set it down again.",
+     lambda a, g: abs(g[0]) > 30.0),
+]
+HOLD_S = 0.6
+
+
+class Bars(Gtk.Box):
+    def __init__(self, title, unit, full):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.unit, self.full = unit, full
+        head = Gtk.Label(label=title, xalign=0)
+        head.add_css_class("title-4")
+        self.append(head)
+        self.rows = []
+        for axis in "xyz":
+            row = Gtk.Box(spacing=8)
+            lab = Gtk.Label(label=axis, width_chars=2)
+            bar = Gtk.LevelBar(min_value=0, max_value=1, hexpand=True)
+            bar.set_mode(Gtk.LevelBarMode.CONTINUOUS)
+            bar.remove_offset_value("low")
+            bar.remove_offset_value("high")
+            bar.remove_offset_value("full")
+            val = Gtk.Label(width_chars=12, xalign=1)
+            val.add_css_class("monospace")
+            row.append(lab)
+            row.append(bar)
+            row.append(val)
+            self.append(row)
+            self.rows.append((bar, val))
+
+    def set(self, v):
+        for (bar, val), x in zip(self.rows, v):
+            bar.set_value(min(1.0, 0.5 + x / (2 * self.full)))
+            val.set_label(f"{x:+8.2f} {self.unit}")
+
+
+class Level(Gtk.DrawingArea):
+    def __init__(self):
+        super().__init__(content_width=220, content_height=220)
+        self.acc = [0.0, 0.0, G]
+        self.set_draw_func(self.draw)
+
+    def draw(self, _area, cr, w, h):
+        r = min(w, h) / 2 - 8
+        cx, cy = w / 2, h / 2
+        cr.set_source_rgba(0.5, 0.5, 0.5, 0.25)
+        cr.arc(cx, cy, r, 0, 2 * math.pi)
+        cr.fill()
+        cr.set_source_rgba(0.5, 0.5, 0.5, 0.8)
+        cr.set_line_width(1.5)
+        for k in (0.33, 1.0):
+            cr.arc(cx, cy, r * k, 0, 2 * math.pi)
+            cr.stroke()
+        cr.move_to(cx - r, cy)
+        cr.line_to(cx + r, cy)
+        cr.move_to(cx, cy - r)
+        cr.line_to(cx, cy + r)
+        cr.stroke()
+        # The bubble floats to the high side: right side up -> right, back edge up -> top of the circle.
+        bx = max(-1.0, min(1.0, self.acc[0] / G))
+        by = max(-1.0, min(1.0, self.acc[1] / G))
+        cr.set_source_rgba(0.2, 0.7, 0.3, 0.9)
+        cr.arc(cx + bx * r, cy - by * r, 16, 0, 2 * math.pi)
+        cr.fill()
+
+
+class Win(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Motion sensor test", default_width=760, default_height=640)
+        self.acc_s = Sensor("aop-sensors-accel", "accel")
+        self.gyr_s = Sensor("aop-sensors-gyro", "anglvel")
+        self.step = 0
+        self.held_since = None
+        self.results = []
+        self.peak = [0.0, 0.0, 0.0]
+        self.last_log = 0.0
+
+        tv = Adw.ToolbarView()
+        tv.add_top_bar(Adw.HeaderBar())
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14,
+                       margin_top=14, margin_bottom=14, margin_start=18, margin_end=18)
+        tv.set_content(body)
+        self.set_content(tv)
+
+        if not self.acc_s.dir or not self.gyr_s.dir:
+            missing = Gtk.Label(label="No aop-sensors-accel / aop-sensors-gyro IIO device.\n"
+                                      "This kernel has no motion driver (the daily does not, yet).", wrap=True)
+            body.append(missing)
+            return
+
+        top = Gtk.Box(spacing=18)
+        left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14, hexpand=True)
+        self.acc_bars = Bars("Accelerometer (Linux convention)", "m/s²", G)
+        self.gyr_bars = Bars("Gyroscope", "°/s", 180.0)
+        self.tilt = Gtk.Label(xalign=0)
+        self.tilt.add_css_class("monospace")
+        left.append(self.acc_bars)
+        left.append(self.tilt)
+        left.append(self.gyr_bars)
+        self.level = Level()
+        top.append(left)
+        top.append(self.level)
+        body.append(top)
+
+        body.append(Gtk.Separator())
+        self.step_title = Gtk.Label(xalign=0)
+        self.step_title.add_css_class("title-2")
+        self.step_text = Gtk.Label(xalign=0, wrap=True)
+        self.step_list = Gtk.Label(xalign=0, use_markup=True)
+        btns = Gtk.Box(spacing=8)
+        skip = Gtk.Button(label="Skip step")
+        skip.connect("clicked", lambda _b: self.finish_step(False))
+        again = Gtk.Button(label="Start over")
+        again.connect("clicked", lambda _b: self.restart())
+        btns.append(skip)
+        btns.append(again)
+        body.append(self.step_title)
+        body.append(self.step_text)
+        body.append(btns)
+        body.append(self.step_list)
+
+        self.show_step()
+        GLib.timeout_add(50, self.tick)
+
+    def restart(self):
+        self.step, self.held_since, self.results = 0, None, []
+        self.show_step()
+
+    def show_step(self):
+        if self.step < len(STEPS):
+            title, text, _ = STEPS[self.step]
+            self.step_title.set_label(f"Step {self.step + 1} of {len(STEPS)}: {title}")
+            self.step_text.set_label(text)
+        else:
+            ok = sum(1 for r in self.results if r["passed"])
+            self.step_title.set_label(f"Done: {ok} of {len(STEPS)} passed")
+            self.step_text.set_label(f"Saved to {RESULT}")
+        lines = []
+        for i, (title, _t, _c) in enumerate(STEPS):
+            if i < len(self.results):
+                r = self.results[i]
+                mark = "✅" if r["passed"] else "⏭"
+                extra = f"  gyro peak {r['gyro_peak_deg_s'][0]:+.0f}/{r['gyro_peak_deg_s'][1]:+.0f}/{r['gyro_peak_deg_s'][2]:+.0f} °/s" \
+                    if "Turn" in title or "Tip" in title else \
+                    f"  accel {r['accel'][0]:+.1f}/{r['accel'][1]:+.1f}/{r['accel'][2]:+.1f}"
+                lines.append(f"{mark} {GLib.markup_escape_text(title)}<small>{GLib.markup_escape_text(extra)}</small>")
+            elif i == self.step:
+                lines.append(f"▶ <b>{GLib.markup_escape_text(title)}</b>")
+            else:
+                lines.append(f"○ {GLib.markup_escape_text(title)}")
+        self.step_list.set_markup("\n".join(lines))
+
+    def finish_step(self, passed, acc=None):
+        if self.step >= len(STEPS):
+            return
+        self.results.append({"step": STEPS[self.step][0], "passed": passed,
+                             "accel": [round(x, 2) for x in (acc or [0, 0, 0])],
+                             "gyro_peak_deg_s": [round(x, 1) for x in self.peak],
+                             "t": time.strftime("%H:%M:%S")})
+        self.step += 1
+        self.held_since = None
+        self.peak = [0.0, 0.0, 0.0]
+        self.save()
+        self.show_step()
+
+    def save(self):
+        os.makedirs(CACHE, exist_ok=True)
+        with open(RESULT, "w") as f:
+            json.dump({"accel_dir": self.acc_s.dir, "gyro_dir": self.gyr_s.dir,
+                       "convention": "as read (the driver gives the IIO convention)", "results": self.results}, f, indent=1)
+
+    def tick(self):
+        raw = self.acc_s.read()
+        gr = self.gyr_s.read()
+        if raw is None or gr is None:
+            self.step_text.set_label("Sensor read failed (no data yet?)")
+            return True
+        acc = list(raw)
+        gyro = [math.degrees(x) for x in gr]
+        self.acc_bars.set(acc)
+        self.gyr_bars.set(gyro)
+        pitch = math.degrees(math.atan2(acc[1], math.hypot(acc[0], acc[2])))
+        roll = math.degrees(math.atan2(acc[0], math.hypot(acc[1], acc[2])))
+        mag = math.sqrt(sum(x * x for x in acc))
+        self.tilt.set_label(f"|a| {mag:5.2f} m/s²   back-up tilt {pitch:+5.1f}°   right-up tilt {roll:+5.1f}°")
+        self.level.acc = acc
+        self.level.queue_draw()
+        for i in range(3):
+            if abs(gyro[i]) > abs(self.peak[i]):
+                self.peak[i] = gyro[i]
+        now = time.monotonic()
+        if now - self.last_log > 1.0:
+            self.last_log = now
+            with open(LOG, "a") as f:
+                f.write(f"{time.strftime('%H:%M:%S')} step={self.step} acc={acc[0]:+.2f},{acc[1]:+.2f},{acc[2]:+.2f} "
+                        f"gyro={gyro[0]:+.1f},{gyro[1]:+.1f},{gyro[2]:+.1f}\n")
+        if self.step < len(STEPS) and STEPS[self.step][2](acc, gyro):
+            if self.held_since is None:
+                self.held_since = now
+            elif now - self.held_since >= (0.1 if STEPS[self.step][0].startswith(("Turn", "Tip")) else HOLD_S):
+                self.finish_step(True, acc)
+        else:
+            self.held_since = None
+        return True
+
+
+class App(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id="dev.m5pro.MotionTest")
+
+    def do_activate(self):
+        (self.props.active_window or Win(self)).present()
+
+
+if __name__ == "__main__":
+    App().run()

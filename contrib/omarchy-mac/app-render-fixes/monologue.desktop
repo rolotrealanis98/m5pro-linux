@@ -2,7 +2,7 @@
 Type=Application
 Name=Monologue
 Comment=Record your camera with one key
-Exec=env QT_QUICK_BACKEND=rhi QSG_RHI_BACKEND=opengl monologue
+Exec=env QT_QUICK_BACKEND=rhi QSG_RHI_BACKEND=vulkan monologue
 Icon=monologue
 Terminal=false
 Categories=AudioVideo;Video;Recorder;

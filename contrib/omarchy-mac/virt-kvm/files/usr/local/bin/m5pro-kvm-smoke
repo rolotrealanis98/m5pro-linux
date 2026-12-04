@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# m5pro-kvm-smoke: boot ONE tiny aarch64 Linux guest under KVM with QEMU and report whether it ran.
+#   m5pro-kvm-smoke --prep            download (never install) the guest kernel and busybox into $WORK and build the initramfs
+#   m5pro-kvm-smoke [--run]           boot the guest (90 s limit), print the guest's output and a PASS/FAIL report
+#   m5pro-kvm-smoke --run --kernel IMG --accel tcg    same with your own kernel, or QEMU's software CPU (control run: if tcg works and kvm
+#                                                      does not, the fault is KVM, not the guest)
+# Needs: sudo for the two downloads in --prep, qemu-system-aarch64 (pacman -S qemu-system-aarch64), /dev/kvm access. Not root: the user needs the kvm group or the 0666 node.
+# The guest kernel is Arch Linux ARM's (4 KiB pages) on this 16 KiB-page host: the case the gap-map row asks about.
+# Work dir: $WORK, default ~/m5pro-kvm. Everything the script creates is under it; `rm -r` it to undo.
+set -u
+WORK=${WORK:-$HOME/m5pro-kvm}; mode=run; KERNEL=; ACCEL=kvm; SECS=90
+while [ $# -gt 0 ]; do case $1 in
+  --prep) mode=prep; shift;; --run) mode=run; shift;;
+  --kernel) KERNEL=$2; shift 2;; --accel) ACCEL=$2; shift 2;; --seconds) SECS=$2; shift 2;;
+  *) sed -n '2,11p' "$0"; exit 2;; esac; done
+mkdir -p "$WORK"
+say() { printf '%s\n' "$*"; }
+
+prep() {
+  command -v bsdtar >/dev/null || { say "bsdtar missing"; return 1; }
+  if [ -z "$KERNEL" ] && [ ! -e "$WORK/Image" ]; then
+    say "== guest kernel (linux-aarch64, downloaded to $WORK/cache, not installed)"
+    sudo pacman -Sddw --noconfirm --cachedir "$WORK/cache" linux-aarch64 2>&1 | tail -2; sudo chown -R "$(id -u):$(id -g)" "$WORK/cache"
+    pk=$(ls -t "$WORK"/cache/linux-aarch64-[0-9]*.pkg.tar.* | head -1); [ -n "$pk" ] || return 1
+    img=$(bsdtar -tf "$pk" | grep -E '^boot/(Image|vmlinuz)' | head -1); say "kernel file in the package: $img"
+    bsdtar -xOf "$pk" "$img" > "$WORK/Image" || return 1
+  fi
+  if [ ! -e "$WORK/initrd.cgz" ]; then
+    say "== busybox initramfs"
+    sudo pacman -Sddw --noconfirm --cachedir "$WORK/cache" busybox 2>&1 | tail -1; sudo chown -R "$(id -u):$(id -g)" "$WORK/cache"
+    rm -rf "$WORK/root"; mkdir -p "$WORK/root"/{bin,proc,sys,dev,lib,usr/lib}
+    bsdtar -xf "$(ls -t "$WORK"/cache/busybox-*.pkg.tar.* | head -1)" -C "$WORK/root" usr/bin/busybox
+    cp "$WORK/root/usr/bin/busybox" "$WORK/root/bin/busybox"
+    if readelf -l "$WORK/root/bin/busybox" 2>/dev/null | grep -q INTERP; then   # dynamic: take the host's libraries (same arch)
+      ldd "$WORK/root/bin/busybox" | awk '/=> \//{print $3} /^\t\//{print $1}' | while read -r l; do mkdir -p "$WORK/root$(dirname "$l")"; cp -L "$l" "$WORK/root$l"; done
+    fi
+    cat > "$WORK/root/init" <<'INIT'
+#!/bin/busybox sh
+/bin/busybox --install -s /bin
+mount -t proc proc /proc; mount -t sysfs sys /sys
+echo "GUEST: $(uname -srm)"
+echo "GUEST: cpus=$(grep -c '^processor' /proc/cpuinfo) $(grep -m1 'CPU part' /proc/cpuinfo)"
+echo "GUEST: mem_kb=$(sed -n 's/MemTotal: *\([0-9]*\).*/\1/p' /proc/meminfo)"
+echo "GUEST: sleep 2 (timer check)"; sleep 2
+echo "GUEST-OK"
+poweroff -f
+INIT
+    chmod +x "$WORK/root/init"
+    (cd "$WORK/root" && find . | cpio -o -H newc 2>/dev/null | gzip -9 > "$WORK/initrd.cgz")
+  fi
+  ls -l "$WORK/Image" "$WORK/initrd.cgz" 2>/dev/null
+}
+
+[ $mode = prep ] && { prep; exit $?; }
+prep >/dev/null || { say "prep failed: run --prep and read its output"; exit 1; }
+command -v qemu-system-aarch64 >/dev/null || { say "FAIL qemu-system-aarch64 not installed"; exit 1; }
+K=${KERNEL:-$WORK/Image}
+say "== host"
+say "kernel: $(uname -r), page size $(getconf PAGESIZE), /dev/kvm: $(ls -l /dev/kvm 2>&1 | awk '{print $1,$3,$4}')"
+say "cmdline kvm bits: $(tr ' ' '\n' </proc/cmdline | grep -E 'kvm|nowfxt' | tr '\n' ' ')"
+before=$(dmesg 2>/dev/null | wc -l)
+CPU=host; [ "$ACCEL" = tcg ] && CPU=max
+say "== boot (accel=$ACCEL, cpu=$CPU, limit ${SECS}s)"
+t0=$(date +%s.%N)
+out=$(timeout "$SECS" qemu-system-aarch64 -M virt,gic-version=3,its=off -accel "$ACCEL" -cpu $CPU -smp 2 -m 512 -nographic -no-reboot \
+      -kernel "$K" -initrd "$WORK/initrd.cgz" -append "console=ttyAMA0 rdinit=/init panic=-1 loglevel=4" 2>&1)
+rc=$?; t1=$(date +%s.%N)
+printf '%s\n' "$out" | grep -E 'GUEST|Kernel panic|Oops|BUG|error|failed|KVM|kvm' | head -20
+say "== host kernel messages during the run"
+dmesg 2>/dev/null | tail -n +$((before+1)) | grep -i -E 'kvm|vgic|gic|stage-2|el2|trap|panic|oops|warn' | head -15
+say "== report"
+printf 'qemu exit %s after %.1f s\n' "$rc" "$(awk -v a="$t0" -v b="$t1" 'BEGIN{print b-a}')"
+if printf '%s' "$out" | grep -q GUEST-OK; then say "PASS guest booted under $ACCEL and powered off by itself"; exit 0; fi
+if [ $rc = 124 ]; then say "FAIL timeout: guest did not finish in ${SECS}s (hang). Full output follows"; else say "FAIL no GUEST-OK. Full output follows"; fi
+printf '%s\n' "$out" | tail -40; exit 1

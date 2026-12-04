@@ -1,0 +1,79 @@
+From fff9a631d35e168325ea0f0f9115d8191d02738c Mon Sep 17 00:00:00 2001
+From: Rolando Trevino <122947376+rolotrealanis98@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 08:38:38 -0500
+Subject: [PATCH 1/2] drm: serve the aurora kernel driver with the asahi native
+ context
+
+The Apple M3+ GPU kernel driver registers as "aurora" instead of
+"asahi".  Its uAPI keeps the asahi ioctl numbers, and the structures
+the asahi native context forwards (get_params, gem_create, vm_bind,
+gem_bind_object, submit, sync) are unchanged; queue_create and the
+render/compute commands only grew at the tail, which the DRM core
+zero-extends.
+
+Add an "aurora" backend that probes and creates asahi contexts, and
+remember which backend probed so context creation opens the device by
+the name that matched rather than the first backend with the same
+context type.
+
+Signed-off-by: Rolando Trevino <122947376+rolotrealanis98@users.noreply.github.com>
+---
+ src/drm/drm_renderer.c | 21 +++++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/src/drm/drm_renderer.c b/src/drm/drm_renderer.c
+index 3eb33e9b..7428fc99 100644
+--- a/src/drm/drm_renderer.c
++++ b/src/drm/drm_renderer.c
+@@ -69,6 +69,18 @@ static const struct backend {
+       .probe = asahi_renderer_probe,
+       .create = asahi_renderer_create,
+    },
++   /* The Aurora kernel driver (Apple M3 and later) is the asahi driver
++    * renamed: same ioctl numbers, and every structure the native context
++    * forwards is either unchanged or only grew at its tail, which the DRM
++    * core zero-extends.  Serve it with the asahi context type so the guest
++    * asahi/Honeykrisp driver keeps working unmodified.
++    */
++   {
++      .context_type = VIRTGPU_DRM_CONTEXT_ASAHI,
++      .name = "aurora",
++      .probe = asahi_renderer_probe,
++      .create = asahi_renderer_create,
++   },
+ #endif
+ #ifdef ENABLE_DRM_PANFROST
+    {
+@@ -88,6 +100,12 @@ static const struct backend {
+ #endif
+ };
+ 
++/* The backend whose device drm_renderer_init() found.  Several backends can
++ * share a context type (asahi and aurora), so drm_renderer_create() must open
++ * the device by the name that actually probed, not the first match.
++ */
++static const struct backend *probed_backend;
++
+ int
+ drm_renderer_init(int drm_fd)
+ {
+@@ -124,6 +142,7 @@ drm_renderer_init(int drm_fd)
+       capset.version_minor = ver->version_minor;
+       capset.version_patchlevel = ver->version_patchlevel;
+       capset.context_type = b->context_type;
++      probed_backend = b;
+ 
+       int ret = b->probe(fd, &capset);
+       if (ret)
+@@ -172,6 +191,8 @@ drm_renderer_create(size_t debug_len, const char *debug_name, int drm_fd)
+ 
+       if (b->context_type != capset.context_type)
+          continue;
++      if (probed_backend && b != probed_backend)
++         continue;
+ 
+       int fd = drm_fd;
+       if (fd < 0)
+-- 
+2.56.0
+

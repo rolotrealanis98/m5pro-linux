@@ -1,0 +1,22 @@
+[Desktop Entry]
+Name=Steam
+Comment=Steam (arm64 client in a muvm microVM)
+Exec=/usr/local/bin/m5pro-steam %U
+Icon=steam
+Terminal=false
+Type=Application
+Categories=Network;FileTransfer;Game;
+MimeType=x-scheme-handler/steam;x-scheme-handler/steamlink;
+Actions=Store;Library;Settings;
+
+[Desktop Action Store]
+Name=Store
+Exec=/usr/local/bin/m5pro-steam steam://store
+
+[Desktop Action Library]
+Name=Library
+Exec=/usr/local/bin/m5pro-steam steam://open/games
+
+[Desktop Action Settings]
+Name=Settings
+Exec=/usr/local/bin/m5pro-steam steam://open/settings

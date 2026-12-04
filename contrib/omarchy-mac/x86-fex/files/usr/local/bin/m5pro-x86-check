@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# m5pro-x86-check: how x86 programs run on this Mac, and whether FEX/muvm/Steam work. Run as the desktop user.
+#   m5pro-x86-check          read-only: packages, binfmt handlers (who answers an x86-64 ELF), FEX rootfs, muvm
+#   m5pro-x86-check --run    attended: a timed muvm microVM (uname, page size), then FEX running an x86-64 program from its rootfs
+set -u
+echo "== packages"; pacman -Q fex-emu muvm libkrun libkrunfw steam omarchy-steam-fex qemu-user-static docker 2>&1 | sed 's/^/   /'
+echo "== binfmt (the kernel tries the most recently registered match first)"
+for h in /proc/sys/fs/binfmt_misc/*; do case $h in */register|*/status) continue;; esac; grep -q 'x86\|386\|i486' <<<"$h" || grep -q 'FEX' <<<"$h" || continue; echo "   $(basename "$h"): $(grep -E '^(interpreter|flags)' "$h" | tr '\n' ' ')"; done
+echo "== FEX rootfs"; ls ~/.fex-emu/RootFS 2>/dev/null | sed 's/^/   /'; [ -d ~/.fex-emu/RootFS ] || echo "   none (FEXRootFSFetcher)"
+echo "== muvm"; command -v muvm >/dev/null && muvm --version 2>&1 | head -1 | sed 's/^/   /' || echo "   not installed"
+echo "== host page size $(getconf PAGESIZE) (FEX and Steam need 4 KiB: that is what the muvm guest kernel gives them)"
+[ "${1:-}" = --run ] || exit 0
+rc=0
+echo "== muvm microVM (60 s limit)"
+out=$(timeout 60 muvm -- sh -c 'uname -srm; getconf PAGESIZE; nproc; free -m | head -2' 2>&1); r=$?; echo "$out" | sed 's/^/   /'
+[ $r = 0 ] && echo "$out" | grep -q '^4096$' && echo "PASS muvm guest runs with 4096-byte pages" || { echo "FAIL muvm (exit $r): the 4 KiB guest did not come up"; rc=1; }
+echo "== FEX x86-64 program (60 s limit)"
+if command -v FEXBash >/dev/null && [ -d ~/.fex-emu/RootFS ]; then
+  out=$(timeout 60 FEXBash -c 'uname -m; /usr/bin/ls /usr/bin | head -3' 2>&1); r=$?; echo "$out" | sed 's/^/   /'
+  echo "$out" | grep -q '^x86_64$' && echo "PASS FEX runs an x86-64 shell" || { echo "FAIL FEX (exit $r)"; rc=1; }
+else echo "   skipped: FEX or its rootfs is missing"; fi
+exit $rc

@@ -1,0 +1,3 @@
+# m5pro-fan: members of the m5fan group may write the SMC fan targets (the driver still clamps to each fan's minimum and
+# maximum, ends a target after fan_lease_s without a rewrite, and hands the fans back to the SMC at fan_guard_c).
+ACTION=="add|change", SUBSYSTEM=="hwmon", ATTR{name}=="macsmc_hwmon", RUN+="/bin/sh -c 'chgrp m5fan %S%p/fan*_target; chmod 0664 %S%p/fan*_target'"

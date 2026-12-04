@@ -1,0 +1,34 @@
+#!/bin/bash
+# m5pro-extdisp-audio: follow the external display's sound. When an HDMI/DisplayPort sink appears (a monitor with
+# speakers plugged in) make it the default output; when it goes, put back the sink that was default before.
+# Runs in the Hyprland session (README: autostart). Off switch: touch ~/.config/m5pro/extdisp-audio-off
+# Needs wpctl (WirePlumber). Never changes volumes.
+set -u
+OFF="$HOME/.config/m5pro/extdisp-audio-off"
+STATE="${XDG_RUNTIME_DIR:-/tmp}/m5pro-extdisp-audio.prev"
+log() { logger -t m5pro-extdisp-audio -- "$*"; }
+# id and name of the first sink whose description or node name says HDMI or DisplayPort ("-" if none)
+ext_sink() {
+  wpctl status 2>/dev/null | awk '/Sinks:/{s=1;next} /Sources:|Filters:|Streams:/{s=0} s' |
+    grep -iE 'hdmi|displayport|DP[ -]?[0-9]' | head -1 | sed -E 's/^[^0-9]*([0-9]+)\..*/\1/'
+}
+default_sink() { wpctl status 2>/dev/null | awk '/Sinks:/{s=1;next} /Sources:|Filters:|Streams:/{s=0} s && /\*/' | head -1 | sed -E 's/^[^0-9]*([0-9]+)\..*/\1/'; }
+sync() {
+  [ -e "$OFF" ] && return 0
+  local ext cur; ext=$(ext_sink); cur=$(default_sink)
+  if [ -n "$ext" ] && [ "$cur" != "$ext" ] && [ ! -e "$STATE" ]; then
+    echo "$cur" > "$STATE"; wpctl set-default "$ext" && log "external sink $ext is the default (was $cur)"
+  elif [ -z "$ext" ] && [ -e "$STATE" ]; then
+    local prev; prev=$(cat "$STATE"); rm -f "$STATE"
+    [ -n "$prev" ] && wpctl set-default "$prev" && log "external sink gone: default back to $prev"
+  fi
+}
+sock="$XDG_RUNTIME_DIR/hypr/${HYPRLAND_INSTANCE_SIGNATURE:-none}/.socket2.sock"
+sync
+if command -v socat >/dev/null && [ -S "$sock" ]; then
+  socat -u "UNIX-CONNECT:$sock" - | while read -r ev; do
+    case "$ev" in monitoradded*|monitorremoved*) sleep 2; sync;; esac
+  done
+else
+  while sleep 5; do sync; done
+fi

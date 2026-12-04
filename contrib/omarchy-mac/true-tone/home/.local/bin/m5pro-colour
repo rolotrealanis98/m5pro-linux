@@ -1,0 +1,412 @@
+#!/usr/bin/env python3
+"""m5pro-colour: True Tone and a Night Shift schedule for the J716s panel.
+
+True Tone: the ambient light sensor (aop_als, IIO in_colortemp_input + in_illuminance_input) gives the room's
+colour temperature; the panel's white point moves part of the way towards it, slowly, and is written to the
+DCP as a white point matrix (apple-dcp white_point_matrix, kernel branch j716s-xdrcolor). The kernel multiplies
+it with the compositor's CTM, so Night Shift (hyprsunset, Omarchy's Night Light) keeps working on top, as on
+macOS where both end up in one DCP matrix.
+
+Night Shift schedule: at the schedule's start and end this turns Omarchy's Night Light on and off through the
+shell (omarchy-shell nightlight enable|disable), so the bar indicator and the menu stay right. A manual toggle in
+between holds until the next boundary, like macOS. Modes: off, custom (from/to), sunset (needs latitude and
+longitude in the config; computed locally, no network).
+
+  m5pro-colour run [--dry-run]
+  m5pro-colour truetone on|off|toggle|status
+  m5pro-colour schedule on|off|toggle|status
+  m5pro-colour status
+"""
+import glob, json, math, os, signal, subprocess, sys, time, tomllib
+from datetime import datetime, timedelta, timezone
+
+HOME = os.path.expanduser("~")
+CONF = os.path.join(os.environ.get("XDG_CONFIG_HOME", HOME + "/.config"), "m5pro-colour/config.toml")
+STATE = os.path.join(os.environ.get("XDG_STATE_HOME", HOME + "/.local/state"), "m5pro-colour/state.json")
+UNIT = "m5pro-colour.service"
+WP_PATHS = ("/sys/class/backlight/apple-panel-bl/device/white_point_matrix",
+            "/sys/bus/platform/drivers/apple-dcp/*/white_point_matrix")
+
+DEFAULTS = {
+    "poll_s": 0.5,
+    # True Tone
+    "strength": 0.5,          # how far the white point moves towards the room's (0..1, in mireds)
+    "min_k": 5000,            # never warmer than this ...
+    "max_k": 6800,            # ... or cooler than this (6504 = the panel's own D65)
+    "full_lux": 30.0,         # full strength at and above this
+    "hold_below_lux": 3.0,    # below this the sensor's colour is noise: keep the current white point
+    "tau_s": 4.0,             # smoothing of the sensor's colour temperature
+    "rate_mired_per_s": 6.0,  # how fast the white point may move (a whole indoor shift takes ~10-20 s)
+    "min_step_mired": 0.5,    # do not write smaller changes while moving
+    "deadband_mired": 3.0,    # once settled, move only when the target is this far away
+    "method": "bradford",     # bradford (full 3x3 chromatic adaptation) or diagonal (per-channel gains)
+    "matrix_space": "linear", # linear: the DCP applies location 9 in linear light; encoded: gains ^ (1/2.2)
+    # Night Shift schedule
+    "schedule": "custom",     # off | custom | sunset
+    "night_from": "22:00",
+    "night_to": "07:00",
+    "latitude": None,         # for schedule = "sunset"
+    "longitude": None,
+}
+
+# Display P3 (D65): the panel's primaries, as its EDID reports them.
+P3 = ((0.680, 0.320), (0.265, 0.690), (0.150, 0.060))
+D65_K = 6504.0
+BRADFORD = ((0.8951, 0.2664, -0.1614), (-0.7502, 1.7135, 0.0367), (0.0389, -0.0685, 1.0296))
+
+
+def log(*a):
+    print(*a, flush=True)
+
+
+def load_conf():
+    c = dict(DEFAULTS)
+    try:
+        with open(CONF, "rb") as f:
+            c.update(tomllib.load(f))
+    except FileNotFoundError:
+        pass
+    return c
+
+
+def load_state():
+    try:
+        with open(STATE) as f:
+            s = json.load(f)
+    except (FileNotFoundError, ValueError):
+        s = {}
+    s.setdefault("truetone", True)
+    s.setdefault("schedule", True)
+    return s
+
+
+def save_state(s):
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(s, f)
+    os.replace(tmp, STATE)
+
+
+# ---- colour ---------------------------------------------------------------------------------------------
+
+def mmul(a, b):
+    return [[sum(a[i][k] * b[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
+
+
+def mvec(a, v):
+    return [sum(a[i][k] * v[k] for k in range(3)) for i in range(3)]
+
+
+def minv(m):
+    (a, b, c), (d, e, f), (g, h, i) = m
+    det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+    return [[(e * i - f * h) / det, (c * h - b * i) / det, (b * f - c * e) / det],
+            [(f * g - d * i) / det, (a * i - c * g) / det, (c * d - a * f) / det],
+            [(d * h - e * g) / det, (b * g - a * h) / det, (a * e - b * d) / det]]
+
+
+def xy_to_xyz(x, y):
+    return [x / y, 1.0, (1 - x - y) / y]
+
+
+def daylight_xy(k):
+    """CIE daylight locus, 4000-25000 K (D65 at 6504 K)."""
+    k = min(max(k, 4000.0), 25000.0)
+    if k <= 7000:
+        x = -4.6070e9 / k**3 + 2.9678e6 / k**2 + 0.09911e3 / k + 0.244063
+    else:
+        x = -2.0064e9 / k**3 + 1.9018e6 / k**2 + 0.24748e3 / k + 0.237040
+    return x, -3.000 * x * x + 2.870 * x - 0.275
+
+
+def rgb_to_xyz():
+    w = xy_to_xyz(*daylight_xy(D65_K))
+    cols = [xy_to_xyz(*p) for p in P3]
+    m = [[cols[j][i] for j in range(3)] for i in range(3)]
+    s = mvec(minv(m), w)
+    return [[m[i][j] * s[j] for j in range(3)] for i in range(3)]
+
+
+M_RGB2XYZ = rgb_to_xyz()
+M_XYZ2RGB = minv(M_RGB2XYZ)
+
+
+def white_point_matrix(kelvin, method="bradford", space="linear"):
+    """Linear P3 matrix that moves the panel's white from D65 to the daylight white at kelvin, normalised so no
+    channel of white exceeds 1 (the panel cannot go brighter; macOS dims the same way)."""
+    src = xy_to_xyz(*daylight_xy(D65_K))
+    dst = xy_to_xyz(*daylight_xy(kelvin))
+    if method == "diagonal":
+        g = mvec(M_XYZ2RGB, dst)
+        g0 = mvec(M_XYZ2RGB, src)
+        g = [g[i] / g0[i] for i in range(3)]
+        mx = max(g)
+        g = [v / mx for v in g]
+        if space == "encoded":
+            g = [v ** (1 / 2.2) for v in g]
+        return [[g[0], 0, 0], [0, g[1], 0], [0, 0, g[2]]]
+    cs, cd = mvec(BRADFORD, src), mvec(BRADFORD, dst)
+    adapt = mmul(minv(BRADFORD), mmul([[cd[0] / cs[0], 0, 0], [0, cd[1] / cs[1], 0], [0, 0, cd[2] / cs[2]]],
+                                      BRADFORD))
+    m = mmul(M_XYZ2RGB, mmul(adapt, M_RGB2XYZ))
+    mx = max(sum(r) for r in m)
+    return [[v / mx for v in r] for r in m]
+
+
+def to_q16(m):
+    return [int(round(v * 65536)) for r in m for v in r]
+
+
+IDENTITY_Q16 = [65536, 0, 0, 0, 65536, 0, 0, 0, 65536]
+
+
+def mired(k):
+    return 1e6 / k
+
+
+def display_target_k(ambient_k, lux, c, current_k):
+    """The panel white for this room: strength of the way towards the room's colour (in mireds), full above
+    full_lux, fading out towards hold_below_lux; held below that."""
+    if ambient_k is None or lux is None or lux < c["hold_below_lux"]:
+        return current_k
+    f = min(1.0, (lux - c["hold_below_lux"]) / max(1e-6, c["full_lux"] - c["hold_below_lux"]))
+    m = mired(D65_K) + c["strength"] * f * (mired(ambient_k) - mired(D65_K))
+    k = 1e6 / m if m > 0 else c["max_k"]
+    return min(max(k, c["min_k"]), c["max_k"])
+
+
+# ---- I/O ------------------------------------------------------------------------------------------------
+
+def als_dir():
+    for d in glob.glob("/sys/bus/iio/devices/iio:device*"):
+        try:
+            if open(d + "/name").read().strip() == "aop-sensors-als":
+                return d
+        except OSError:
+            pass
+    return None
+
+
+def read_float(p):
+    try:
+        v = float(open(p).read())
+        return v if math.isfinite(v) else None
+    except (OSError, ValueError):
+        return None
+
+
+def wp_path():
+    for g in WP_PATHS:
+        for p in glob.glob(g):
+            return p
+    return None
+
+
+def write_wp(path, q16, dry):
+    s = " ".join(str(v) for v in q16)
+    if dry:
+        log("dry-run: white_point_matrix <-", s)
+        return True
+    try:
+        with open(path, "w") as f:
+            f.write(s + "\n")
+        return True
+    except OSError as e:
+        log("white_point_matrix write failed:", e)
+        return False
+
+
+def nightlight(on):
+    """Omarchy's Night Light through its shell, so the indicator and menu follow; hyprsunset directly without it."""
+    try:
+        # Not -q: quiet mode returns 0 even without a running shell, which would skip the fallback below.
+        r = subprocess.run(["omarchy-shell", "nightlight", "enable" if on else "disable"],
+                           capture_output=True, text=True, timeout=10)
+        if r.returncode == 0:
+            return True
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    # No shell: drive hyprsunset as Omarchy does.
+    try:
+        if subprocess.run(["pgrep", "-x", "hyprsunset"], capture_output=True).returncode:
+            subprocess.Popen(["setsid", "uwsm-app", "--", "hyprsunset"], stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+            time.sleep(1.5)
+        subprocess.run(["hyprctl", "hyprsunset", "temperature", "4000" if on else "6500"], capture_output=True,
+                       timeout=5)
+        if not on:
+            subprocess.run(["hyprctl", "hyprsunset", "identity"], capture_output=True, timeout=5)
+        return True
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+# ---- schedule -------------------------------------------------------------------------------------------
+
+def hm(s):
+    h, m = s.split(":")
+    return int(h) * 60 + int(m)
+
+
+def sun_times(day, lat, lon):
+    """NOAA sunrise/sunset (UTC datetimes) for a date; None in polar day/night."""
+    n = day.timetuple().tm_yday
+    g = 2 * math.pi / 365 * (n - 1)
+    eq = 229.18 * (0.000075 + 0.001868 * math.cos(g) - 0.032077 * math.sin(g) - 0.014615 * math.cos(2 * g)
+                   - 0.040849 * math.sin(2 * g))
+    decl = (0.006918 - 0.399912 * math.cos(g) + 0.070257 * math.sin(g) - 0.006758 * math.cos(2 * g)
+            + 0.000907 * math.sin(2 * g) - 0.002697 * math.cos(3 * g) + 0.00148 * math.sin(3 * g))
+    la = math.radians(lat)
+    c = math.cos(math.radians(90.833)) / (math.cos(la) * math.cos(decl)) - math.tan(la) * math.tan(decl)
+    if abs(c) > 1:
+        return None
+    ha = math.degrees(math.acos(c))
+    base = datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
+    rise = base + timedelta(minutes=720 - 4 * (lon + ha) - eq)
+    sset = base + timedelta(minutes=720 - 4 * (lon - ha) - eq)
+    return rise, sset
+
+
+def night_now(c, now):
+    """True/False for the schedule's wanted state at local time now, None if the schedule is off/unusable."""
+    mode = c.get("schedule", "off")
+    if mode == "custom":
+        t = now.hour * 60 + now.minute
+        a, b = hm(c["night_from"]), hm(c["night_to"])
+        return (a <= t < b) if a < b else (t >= a or t < b)
+    if mode == "sunset" and c.get("latitude") is not None and c.get("longitude") is not None:
+        st = sun_times(now.date(), float(c["latitude"]), float(c["longitude"]))
+        if not st:
+            return None
+        rise, sset = (x.astimezone(now.tzinfo) for x in st)
+        return not (rise <= now < sset)
+    return None
+
+
+# ---- daemon ---------------------------------------------------------------------------------------------
+
+def run(dry):
+    c, st = load_conf(), load_state()
+    conf_mtime = state_mtime = 0
+    path = wp_path() or ("(dry-run)" if dry else None)
+    if not path:
+        log("no white_point_matrix in sysfs (kernel without j716s-xdrcolor): True Tone off, schedule only")
+    als = als_dir()
+    if not als:
+        log("no aop-sensors-als IIO device: True Tone off")
+    amb_m = None            # smoothed ambient colour, mireds
+    cur_k = D65_K           # white point being shown
+    written = None
+    last_night = None
+    last = time.monotonic()
+    stop = []
+    signal.signal(signal.SIGTERM, lambda *a: stop.append(1))
+    signal.signal(signal.SIGINT, lambda *a: stop.append(1))
+
+    while not stop:
+        time.sleep(c["poll_s"])
+        now_m = time.monotonic()
+        dt, last = now_m - last, now_m
+        for p, attr in ((CONF, "c"), (STATE, "s")):
+            try:
+                m = os.stat(p).st_mtime
+            except FileNotFoundError:
+                m = 0
+            if attr == "c" and m != conf_mtime:
+                conf_mtime, c = m, load_conf()
+            if attr == "s" and m != state_mtime:
+                state_mtime, st = m, load_state()
+
+        # Night Shift schedule: act on transitions only, so a manual toggle holds until the next boundary.
+        want = night_now(c, datetime.now().astimezone()) if st["schedule"] else None
+        if want is not None and want != last_night:
+            if last_night is not None or want:
+                log("schedule: Night Shift", "on" if want else "off")
+                if not dry:
+                    nightlight(want)
+            last_night = want
+        elif want is None:
+            last_night = None
+
+        # True Tone
+        if not path or not als:
+            continue
+        target_k = D65_K
+        if st["truetone"]:
+            k = read_float(als + "/in_colortemp_input")
+            lux = read_float(als + "/in_illuminance_input")
+            if k and 1000 < k < 25000 and lux is not None and lux >= c["hold_below_lux"]:
+                a = 1 - math.exp(-dt / max(0.1, c["tau_s"]))
+                amb_m = mired(k) if amb_m is None else amb_m + a * (mired(k) - amb_m)
+            target_k = display_target_k(1e6 / amb_m if amb_m else None, lux, c, cur_k)
+        # Deadband: sensor and lux jitter around a settled white point writes nothing. Never for the panel's own
+        # white: True Tone off (or a neutral room) must land exactly on D65, not stop within a deadband of it.
+        if target_k != D65_K and written is not None and abs(mired(target_k) - mired(written)) < c["deadband_mired"]:
+            target_k = written
+        step = c["rate_mired_per_s"] * dt
+        d = mired(target_k) - mired(cur_k)
+        cur_k = 1e6 / (mired(cur_k) + max(-step, min(step, d)))
+        if abs(mired(cur_k) - mired(D65_K)) < 0.05:
+            cur_k = D65_K
+        settled = abs(mired(target_k) - mired(cur_k)) < 1e-3
+        if written is not None and abs(mired(cur_k) - mired(written)) < c["min_step_mired"] and \
+                not (settled and cur_k != written):
+            continue
+        q = IDENTITY_Q16 if cur_k == D65_K else to_q16(white_point_matrix(cur_k, c["method"], c["matrix_space"]))
+        if write_wp(path, q, dry):
+            written = cur_k
+            log(f"white point {cur_k:.0f} K (room {1e6 / amb_m if amb_m else 0:.0f} K)")
+
+    if path and written not in (None, D65_K):
+        write_wp(path, IDENTITY_Q16, dry)
+        log("stopped: white point back to the panel's own")
+
+
+# ---- CLI ------------------------------------------------------------------------------------------------
+
+def unit(cmd):
+    return subprocess.run(["systemctl", "--user", cmd, UNIT], capture_output=True).returncode
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    if argv[0] == "run":
+        run("--dry-run" in argv)
+        return 0
+    st = load_state()
+    if argv[0] in ("truetone", "schedule") and len(argv) > 1:
+        key, op = argv[0], argv[1]
+        if op == "status":
+            on = st[key] and unit("is-active") == 0
+            if key == "truetone":
+                on = on and bool(wp_path())
+            print("on" if on else "off")
+            return 0 if on else 1
+        st[key] = {"on": True, "off": False, "toggle": not st[key]}[op]
+        save_state(st)
+        if st["truetone"] or st["schedule"]:
+            subprocess.run(["systemctl", "--user", "enable", "--now", UNIT], capture_output=True)
+        else:
+            subprocess.run(["systemctl", "--user", "disable", "--now", UNIT], capture_output=True)
+        print(f"{key} {'on' if st[key] else 'off'}")
+        return 0
+    if argv[0] == "status":
+        c, als, p = load_conf(), als_dir(), wp_path()
+        print(json.dumps({
+            "service": "active" if unit("is-active") == 0 else "inactive",
+            "truetone": st["truetone"], "schedule": st["schedule"], "schedule_mode": c["schedule"],
+            "night_now": night_now(c, datetime.now().astimezone()),
+            "room_k": read_float(als + "/in_colortemp_input") if als else None,
+            "room_lux": read_float(als + "/in_illuminance_input") if als else None,
+            "white_point_matrix": open(p).read().strip() if p else None,
+        }))
+        return 0
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

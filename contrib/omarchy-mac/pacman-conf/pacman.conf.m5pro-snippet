@@ -2,9 +2,13 @@
 # Why: Omarchy channel switches, `omarchy refresh pacman` and `omarchy reinstall` rewrite /etc/pacman.conf and then run a full
 # upgrade; without IgnorePkg that would put another repo's kernel, m1n1/aura, firmware or Mesa over the hand-built ones.
 # The boot guard (contrib/distro/pkg/m5pro-boot/) refuses such a transaction even when this line is lost.
+# pacman has no end-of-line comments: a "# note" after a value is read as more package names, so notes go on their own line.
 [options]
+# m5pro-boot-guard
 IgnorePkg   = hyprland linux linux-aarch64* linux-asahi* linux-aurora* linux-omarchy* m1n1 m1n1-* uboot-* u-boot* limine limine-* mkinitcpio mkinitcpio-* dracut grub asahi-scripts asahi-meta asahi-fwextract asahi-configs omarchy-mac-boot omarchy-mac omarchy-aurora-firmware mesa-aurora vulkan-aurora linux-firmware linux-firmware-* kernel-modules-hook plymouth-theme-*
-IgnorePkg   = libfprint-git # m5pro-touchid-guard
-IgnorePkg   = speakersafetyd speakerguardd-v2 aurora-speaker-upgrade asahi-audio aurora-audio triforce-lv2 alsa-ucm-conf-asahi alsa-ucm-conf-aurora omarchy-power-profiles-daemon power-profiles-daemon libva-v4l2-request-avd avd-fw aurora-camera-denoise aurora-camera hyprland-m5pro aquamarine hyprutils hyprlang hyprcursor hyprgraphics hyprwayland-scanner hyprland-qt-support hyprtoolkit hyprwire hyprland-protocols hyprland-guiutils hyprlock aura aura-* aurora-fwextract aurora-scripts aurora-bless asahi-bless # m5pro-local-builds (safe-update holds.conf `hold`: native omarchy update and yay skip them)
+# m5pro-touchid-guard
+IgnorePkg   = libfprint-git
+# m5pro-local-builds (safe-update holds.conf `hold`: native omarchy update and yay skip them)
+IgnorePkg   = speakersafetyd speakerguardd-v2 aurora-speaker-upgrade asahi-audio aurora-audio triforce-lv2 alsa-ucm-conf-asahi alsa-ucm-conf-aurora omarchy-power-profiles-daemon power-profiles-daemon libva-v4l2-request-avd avd-fw aurora-camera-denoise aurora-camera hyprland-m5pro aquamarine hyprutils hyprlang hyprcursor hyprgraphics hyprwayland-scanner hyprland-qt-support hyprtoolkit hyprwire hyprland-protocols hyprland-guiutils hyprlock aura aura-* aurora-fwextract aurora-scripts aurora-bless asahi-bless
 
 # Sections present on the Mac besides core, extra and omarchy: [alarm] and [aur], both through /etc/pacman.d/mirrorlist.

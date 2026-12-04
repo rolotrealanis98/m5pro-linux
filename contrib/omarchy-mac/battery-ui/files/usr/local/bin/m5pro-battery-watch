@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# m5pro-battery-watch: log the battery while it discharges and judge the indicator against the hardware.
+#   m5pro-battery-watch [--minutes N] [--interval S] [--out FILE]      defaults: 10 minutes, every 30 s
+# Run it on battery (unplug the charger first). It reads upower (what the Omarchy bar and power panel show) and the SMC's
+# own counters (macsmc-battery), and prints one CSV row per sample plus a summary. It changes nothing.
+# Note: derived_pct is energy_now/energy_full; the SMC's own percentage (what upower and the bar show) runs a few points
+# higher on this Mac (73 vs 68.8 on 2026-11-24), so the check is upower vs sysfs capacity, not vs derived_pct.
+set -u
+BAT=/sys/class/power_supply/macsmc-battery
+UP=/org/freedesktop/UPower/devices/battery_macsmc_battery
+mins=10; every=30; out=
+while [ $# -gt 0 ]; do
+  case $1 in
+    --minutes) mins=$2; shift 2;;
+    --interval) every=$2; shift 2;;
+    --out) out=$2; shift 2;;
+    -h|--help) sed -n '2,7p' "$0"; exit 0;;
+    *) echo "unknown option $1" >&2; exit 2;;
+  esac
+done
+[ -d $BAT ] || { echo "no $BAT" >&2; exit 2; }
+rd() { cat "$BAT/$1" 2>/dev/null || echo 0; }
+upv() { upower -i $UP 2>/dev/null | sed -n "s/^ *$1: *//p" | head -1; }
+emit() { if [ -n "$out" ]; then tee -a "$out"; else cat; fi; }
+st=$(rd status)
+[ "$st" = Discharging ] || echo "NOTE: status is '$st', not Discharging: unplug the charger for a real discharge test" >&2
+{
+echo "t_s,sysfs_status,sysfs_pct,upower_pct,upower_state,energy_now_Wh,energy_full_Wh,derived_pct,power_W,upower_rate_W,upower_tte_h,icon"
+t0=$SECONDS; n=$(( mins*60 / every )); [ $n -lt 1 ] && n=1
+for i in $(seq 0 "$n"); do
+  en=$(rd energy_now); ef=$(rd energy_full); pw=$(rd power_now)
+  awk -v t=$((SECONDS-t0)) -v s="$(rd status)" -v c="$(rd capacity)" -v up="$(upv percentage | tr -d '%')" -v us="$(upv state)" \
+      -v en="$en" -v ef="$ef" -v pw="$pw" -v ur="$(upv energy-rate | awk '{print $1}')" -v tte="$(upv 'time to empty' | awk '{print $1}')" -v ic="$(upv icon-name | tr -d "'")" \
+      'BEGIN{printf "%d,%s,%s,%s,%s,%.2f,%.2f,%.1f,%.2f,%s,%s,%s\n",t,s,c,up,us,en/1e6,ef/1e6,(ef>0?100*en/ef:0),(pw<0?-pw:pw)/1e6,ur,tte,ic}'
+  [ "$i" -lt "$n" ] && sleep "$every"
+done
+} | emit > /tmp/.m5pro-bw.$$
+cat /tmp/.m5pro-bw.$$; 
+awk -F, 'NR==2{p0=$3;e0=$6;t0=$1} NR>1{p1=$3;e1=$6;t1=$1;if($2!="Discharging")nd++;if(($3-$4>2)||($4-$3>2))mis++;sum+=$9;k++} END{
+  dt=(t1-t0)/3600; printf "\n== summary\nsamples %d over %.1f min, mean draw %.1f W\n",k,(t1-t0)/60,(k?sum/k:0);
+  if(dt>0&&e0>e1) printf "measured discharge %.1f W (energy_now %.2f -> %.2f Wh), battery %s%% -> %s%%\n",(e0-e1)/dt,e0,e1,p0,p1;
+  printf "samples not Discharging: %d; samples where upower and sysfs percent differ by >2: %d\n",nd+0,mis+0}' /tmp/.m5pro-bw.$$
+rm -f /tmp/.m5pro-bw.$$
+echo "Judge by eye: the bar icon, its tooltip and the power panel must follow the upower columns above (percent, 'Discharging', time to empty)."

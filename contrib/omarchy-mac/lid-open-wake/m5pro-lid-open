@@ -1,0 +1,20 @@
+#!/bin/bash
+# m5pro-lid-open: what Omarchy's lid-open binding runs on the J716s.
+#
+# Omarchy lights the panel after a lid open only through the resume from suspend. On this Mac the lid
+# locks without suspending (/etc/systemd/logind.conf.d/50-m5pro.conf), and the lock blanks the panel
+# 5 s after it locks. The stock lid-open action (omarchy-hyprland-monitor-clamshell) turns DPMS back
+# on only when it re-enables a clamshelled panel, so the panel stayed dark until a key was pressed.
+#
+# 1. omarchy-system-wake: panel on, keyboard backlight restored, then the stock clamshell action.
+# 2. A one-pixel cursor nudge: the lock screen sees pointer motion and runs its own wake, so Touch ID
+#    is listening again and the 5 s blank timer restarts (an open lid nobody uses goes dark again).
+#    Outside the lock the nudge is invisible (the cursor returns to the same pixel).
+omarchy-system-wake >/dev/null 2>&1 || true
+
+pos=$(hyprctl cursorpos 2>/dev/null) || exit 0
+x=${pos%%,*}; y=${pos##*, }
+[[ $x =~ ^-?[0-9]+$ && $y =~ ^-?[0-9]+$ ]] || exit 0
+hyprctl dispatch "hl.dsp.cursor.move({ x = $((x + 1)), y = $y })" >/dev/null 2>&1 || true
+sleep 0.05
+hyprctl dispatch "hl.dsp.cursor.move({ x = $x, y = $y })" >/dev/null 2>&1 || true

@@ -1,0 +1,65 @@
+From f43d085035bd0ab36b208d02c84c388ab987feac Mon Sep 17 00:00:00 2001
+From: Rolando Trevino <122947376+rolotrealanis98@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 09:06:19 -0500
+Subject: [PATCH 2/2] drm/asahi: refuse unsupported queue priorities as an
+ ioctl error
+
+QUEUE_CREATE with a priority above MEDIUM failed the whole ccmd
+dispatch. That stops processing of the context's command stream, so
+the guest spins forever in vdrm_host_sync() waiting for a seqno the
+host never writes. The asahi Gallium driver asks for a HIGH priority
+queue for high-priority contexts and falls back to MEDIUM when the
+ioctl fails, so EGL/GLX in the guest hung at screen creation.
+
+Return -EINVAL in the response instead, which the guest sees as a
+failed ioctl and handles.
+
+Signed-off-by: Rolando Trevino <122947376+rolotrealanis98@users.noreply.github.com>
+---
+ src/drm/asahi/asahi_renderer.c | 23 +++++++++++++++--------
+ 1 file changed, 15 insertions(+), 8 deletions(-)
+
+diff --git a/src/drm/asahi/asahi_renderer.c b/src/drm/asahi/asahi_renderer.c
+index d6845021..0ac7d59b 100644
+--- a/src/drm/asahi/asahi_renderer.c
++++ b/src/drm/asahi/asahi_renderer.c
+@@ -386,14 +386,6 @@ asahi_ccmd_ioctl_simple(struct drm_context *dctx, struct vdrm_ccmd_req *hdr)
+       return -EINVAL;
+    }
+ 
+-   if (iocnr == DRM_ASAHI_QUEUE_CREATE) {
+-      struct drm_asahi_queue_create *args = (void *)req->payload;
+-      if (args->priority > MAX_PRIORITY) {
+-         drm_err("unexpected priority %u\n", args->priority);
+-         return -EINVAL;
+-      }
+-   }
+-
+    struct asahi_ccmd_ioctl_simple_rsp *rsp;
+    unsigned rsp_len = sizeof(*rsp);
+ 
+@@ -404,6 +396,21 @@ asahi_ccmd_ioctl_simple(struct drm_context *dctx, struct vdrm_ccmd_req *hdr)
+    if (!rsp)
+       return -ENOMEM;
+ 
++   if (iocnr == DRM_ASAHI_QUEUE_CREATE) {
++      struct drm_asahi_queue_create *args = (void *)req->payload;
++      if (args->priority > MAX_PRIORITY) {
++         /* Refuse the queue, but as an ioctl result rather than a failed
++          * dispatch: drivers ask for a high-priority queue first and fall
++          * back to medium when the ioctl fails, while a failed dispatch
++          * stops the context and leaves the guest waiting for a seqno that
++          * never comes.
++          */
++         drm_log("unsupported queue priority %u", args->priority);
++         rsp->ret = -EINVAL;
++         return 0;
++      }
++   }
++
+    /* Copy the payload because the kernel can write (if IOC_OUT bit
+     * is set) and to avoid casting away the const:
+     */
+-- 
+2.56.0
+

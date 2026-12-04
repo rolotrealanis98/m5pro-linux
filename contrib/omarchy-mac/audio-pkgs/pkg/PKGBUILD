@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: MIT
+# Maintainer: none (local, for review before any upstream offer)
+# The J716 (MacBook Pro 16-inch, M5 Pro/Max) userspace that is NOT speaker protection: the UCM profile (jack included)
+# and the WirePlumber fragments for the headphone jack and Bluetooth. aurora-audio 4.1 and alsa-ucm-conf-aurora 10 from
+# Omarchy's repos carry j316/j616/j700 and no J716. Stage the sources with ./stage.sh first.
+pkgname=aurora-audio-j716
+pkgver=0.1
+pkgrel=1
+pkgdesc='Aurora/Asahi audio: J716 UCM profile and jack/Bluetooth WirePlumber fragments'
+arch=('aarch64')
+license=('BSD-3-Clause' 'MIT')
+depends=('alsa-ucm-conf-aurora' 'wireplumber')
+source=('src.tar')
+sha256sums=('SKIP')
+
+package() {
+  cd "$srcdir/src"
+  install -Dm0644 "ucm/MacBook Pro J716.conf" "$pkgdir/usr/share/alsa/ucm2/conf.d/macaudio/MacBook Pro J716.conf"
+  install -Dm0644 ucm/j716/HiFi.conf "$pkgdir/usr/share/alsa/ucm2/conf.d/macaudio/j716/HiFi.conf"
+  install -Dm0644 ucm/j716/Headphones.conf "$pkgdir/usr/share/alsa/ucm2/conf.d/macaudio/j716/Headphones.conf"
+  install -Dm0644 wireplumber/99-asahi-j716-jack.conf "$pkgdir/usr/share/wireplumber/wireplumber.conf.d/99-asahi-j716-jack.conf"
+  install -Dm0644 wireplumber/99-asahi-j716-bluetooth.conf "$pkgdir/usr/share/wireplumber/wireplumber.conf.d/99-asahi-j716-bluetooth.conf"
+}

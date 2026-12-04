@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# m5pro-sep-key-trial: one SEP-sealed key, end to end, with no change to disk encryption.
+#   m5pro-sep-key-trial check          read-only: SEP driver, "trusted" key type, hwrng, xART guard line, keyctl
+#   m5pro-sep-key-trial seal           make a 32-byte trusted key (the SEP generates and seals it), save its sealed blob to $DIR/blob
+#   m5pro-sep-key-trial load           put the saved blob back into the session keyring (run this after a reboot: that is the real test)
+#   m5pro-sep-key-trial tamper         flip one byte of the blob in a copy and try to load it: it must be refused
+#   m5pro-sep-key-trial volume         optional: a 32 MiB loop file formatted through dm-crypt with the trusted key; write, close, reopen, read back
+#   m5pro-sep-key-trial undo           remove the keys, the loop device and $DIR
+# Run with sudo (the key lives in root's user keyring; the blob folder stays in the invoking user's home). $DIR defaults to ~/m5pro-sep-trial (the blob is sealed to this SEP; it is no secret by itself).
+# What this proves: the SEP seals and unseals a key for Linux (kernel "trusted" type, source applesep). What it does not do: unlock root,
+# touch LUKS, FileVault or macOS state. It writes nothing to the xART gigalocker as far as the driver's xart_guard policy shows: confirm in `check`.
+set -u
+H=$HOME; [ -n "${SUDO_USER:-}" ] && H=$(getent passwd "$SUDO_USER" | cut -d: -f6)
+DIR=${DIR:-$H/m5pro-sep-trial}; NAME=m5pro_sep_trial
+cmd=${1:-check}
+mkdir -p "$DIR"
+case $cmd in
+check)
+  echo "driver:  $(lsmod | grep -c '^apple_sep') apple_sep loaded; /dev/sep-key $(ls -l /dev/sep-key 2>&1 | awk '{print $1}')"
+  echo "options: $(cat /sys/module/apple_sep/parameters/xart_guard 2>/dev/null | sed 's/^/xart_guard=/') $(cat /sys/module/apple_sep/parameters/xart_writes 2>/dev/null | sed 's/^/xart_writes=/')"
+  dmesg 2>/dev/null | grep -E 'trusted-keys|trusted_key|xART guard' | sed 's/^/dmesg:   /'
+  echo "hwrng:   $(cat /sys/class/misc/hw_random/rng_current 2>&1)"
+  grep -E 'CONFIG_(TRUSTED_KEYS|ENCRYPTED_KEYS|DM_CRYPT)=' <(zcat /proc/config.gz) | sed 's/^/config:  /'
+  echo "(ENCRYPTED_KEYS is not set on this kernel: the trusted key cannot wrap other keys, but dm-crypt can take a trusted key directly)"
+  command -v keyctl >/dev/null && echo "keyctl:  $(keyctl --version 2>&1 | head -1)" || echo "keyctl missing";;
+seal)
+  id=$(keyctl add trusted sep_trial "new 32" @u) || { echo "FAIL: the SEP refused to create/seal a key"; exit 1; }
+  keyctl pipe "$id" > "$DIR/blob" && chmod 600 "$DIR/blob"
+  echo "PASS sealed: key $id, blob $(wc -c < "$DIR/blob") bytes in $DIR/blob"; keyctl print "$id" | cut -c1-24;;
+load)
+  [ -s "$DIR/blob" ] || { echo "no blob: run seal first"; exit 1; }
+  keyctl show @u | grep -q sep_trial && keyctl unlink "$(keyctl search @u trusted sep_trial)" @u
+  id=$(keyctl add trusted sep_trial "load $(cat "$DIR/blob")" @u) && echo "PASS unsealed by the SEP: key $id loaded from the saved blob" || { echo "FAIL load refused"; exit 1; };;
+tamper)
+  [ -s "$DIR/blob" ] || { echo "no blob"; exit 1; }
+  python3 - "$DIR/blob" "$DIR/blob.bad" <<'PY'
+import sys
+b = open(sys.argv[1]).read().strip()
+i = len(b)//2
+open(sys.argv[2], "w").write(b[:i] + ("0" if b[i] != "0" else "1") + b[i+1:])
+PY
+  if keyctl add trusted sep_trial_bad "load $(cat "$DIR/blob.bad")" @u >/dev/null 2>&1; then echo "FAIL a tampered blob was accepted"; exit 1; else echo "PASS tampered blob refused"; fi;;
+volume)
+  [ "$(id -u)" = 0 ] || { echo "run volume as root (the key must be in root's keyring: run seal/load as root too)"; exit 1; }
+  img=$DIR/vol.img; [ -e $img ] || truncate -s 32M $img
+  lo=$(losetup -f --show $img) && echo "$lo" > "$DIR/loop"
+  sz=$(blockdev --getsz "$lo")
+  dmsetup create $NAME --table "0 $sz crypt aes-xts-plain64 :32:trusted:sep_trial 0 $lo 0" || { echo "FAIL dm-crypt would not take the trusted key (kernel may lack trusted-key support in dm-crypt)"; losetup -d "$lo"; exit 1; }
+  echo "sep-trial-$(date +%s)" > /tmp/.sep-trial-plain; dd if=/tmp/.sep-trial-plain of=/dev/mapper/$NAME bs=512 count=1 conv=sync 2>/dev/null
+  dmsetup remove $NAME; dmsetup create $NAME --table "0 $sz crypt aes-xts-plain64 :32:trusted:sep_trial 0 $lo 0"
+  back=$(dd if=/dev/mapper/$NAME bs=512 count=1 2>/dev/null | tr -d '\0' | head -c 40); echo "read back: $back"
+  cmp -s <(head -c ${#back} /tmp/.sep-trial-plain) <(printf '%s' "$back") && echo "PASS data round-trips through the SEP-sealed key" || echo "FAIL mismatch"
+  raw=$(dd if=$lo bs=512 count=1 2>/dev/null | strings | head -c 30); [ -z "$raw" ] && echo "PASS raw image shows no plaintext" || echo "FAIL plaintext visible on the raw device"
+  dmsetup remove $NAME; losetup -d "$lo"; rm -f /tmp/.sep-trial-plain;;
+undo)
+  [ -e /dev/mapper/$NAME ] && dmsetup remove $NAME
+  [ -s "$DIR/loop" ] && losetup -d "$(cat "$DIR/loop")" 2>/dev/null
+  for k in sep_trial sep_trial_bad; do i=$(keyctl search @u trusted $k 2>/dev/null) && keyctl unlink "$i" @u; done
+  rm -rf --one-file-system "$DIR"; echo "removed";;
+*) sed -n '2,12p' "$0"; exit 2;;
+esac

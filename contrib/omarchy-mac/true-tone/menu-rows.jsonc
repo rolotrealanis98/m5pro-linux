@@ -1,0 +1,4 @@
+  // True Tone and the Night Shift schedule (m5pro-linux contrib/omarchy-mac/true-tone). Rows show a check mark while on.
+  // Night Light itself stays Omarchy's own toggle (hyprsunset); the schedule just turns it on and off at its times.
+  "system.true-tone": {"icon":"󰖨","label":"True Tone","aliases":["truetone","white point","ambient colour","ambient color"],"description":"The screen's white follows the room's light","checked":"m5pro-colour truetone status","action":"m5pro-colour truetone toggle"},
+  "system.night-shift-schedule": {"icon":"󰔎","label":"Night Shift schedule","aliases":["night shift","nightlight schedule"],"description":"Night Light on and off at set times (~/.config/m5pro-colour/config.toml)","checked":"m5pro-colour schedule status","action":"m5pro-colour schedule toggle"}

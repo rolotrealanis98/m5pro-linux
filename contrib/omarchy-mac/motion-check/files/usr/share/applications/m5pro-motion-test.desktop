@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Motion Sensor Test
+Comment=Live accelerometer and gyroscope values with guided checks (J716s)
+Exec=m5pro-motion-test
+Icon=input-tablet
+Terminal=false
+Categories=System;Utility;

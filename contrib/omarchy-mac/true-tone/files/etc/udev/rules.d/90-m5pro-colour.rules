@@ -1,0 +1,3 @@
+# m5pro-linux contrib/omarchy-mac/true-tone: let the video group set the panel's white point (True Tone)
+# (apple-dcp white_point_matrix, kernel branch j716s-xdrcolor). "add" covers the built-in driver's coldplug, "bind" a later bind.
+ACTION=="add|bind", SUBSYSTEM=="platform", DRIVER=="apple-dcp", TEST=="white_point_matrix", RUN+="/usr/bin/chgrp video /sys%p/white_point_matrix", RUN+="/usr/bin/chmod 0664 /sys%p/white_point_matrix"

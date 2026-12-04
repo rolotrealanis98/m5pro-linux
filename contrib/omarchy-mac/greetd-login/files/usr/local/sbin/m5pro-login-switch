@@ -1,0 +1,31 @@
+#!/bin/bash
+# m5pro-login-switch greetd|tty2|status - choose how the M5 Pro signs the desktop user in at boot. Run as root.
+#   greetd  Omarchy 4.6's login screen (greetd) with autologin; the session is m5pro-greetd-session.
+#           The tty2 getty is turned off, its drop-ins stay (tty2-autologin item) for the way back.
+#   tty2    back to the getty autologin on tty2 (~/.bash_profile starts hypr-session); greetd off.
+#   status  which one is set up for the next boot.
+# Both take effect at the next boot; the running session is left alone.
+set -euo pipefail
+user=${M5PRO_LOGIN_USER:-$(getent passwd 1001 | cut -d: -f1)}
+config=/etc/greetd/config.toml
+session=/usr/local/bin/m5pro-greetd-session
+case ${1:-status} in
+greetd)
+  [[ -x $session ]] || { echo "missing $session"; exit 1; }
+  omarchy-system-login "$user" --autologin
+  # omarchy-system-login writes the whole file with Omarchy's login-session; autologin gets ours.
+  # (The login screen's own sessions keep login-session: logging out and in again starts uwsm Hyprland.)
+  sed -i "/^\[initial_session\]/,/^\[/ s|^command = .*|command = \"$session\"|" "$config"
+  grep -q "^command = \"$session\"" "$config" || { echo "could not set the autologin session in $config"; exit 1; }
+  systemctl enable greetd.service
+  systemctl disable getty@tty2.service
+  ;;
+tty2)
+  systemctl disable greetd.service
+  systemctl enable getty@tty2.service
+  ;;
+status) ;;
+*) echo "usage: $0 greetd|tty2|status"; exit 2 ;;
+esac
+printf 'greetd %s, getty@tty2 %s\n' "$(systemctl is-enabled greetd.service 2>/dev/null || true)" "$(systemctl is-enabled getty@tty2.service 2>/dev/null || true)"
+[[ -r $config ]] && sed -n '/^\[initial_session\]/,$p' "$config"

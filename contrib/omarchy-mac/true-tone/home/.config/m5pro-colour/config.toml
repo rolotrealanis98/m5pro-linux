@@ -1,0 +1,14 @@
+# m5pro-colour (True Tone + Night Shift schedule). Defaults are at the top of ~/.local/bin/m5pro-colour.
+# Changes apply within a second (the service re-reads this file).
+
+# True Tone: how far the panel's white moves towards the room's colour (0..1), and its limits in kelvin.
+strength = 0.5
+min_k = 5000
+max_k = 6800
+
+# Night Shift schedule: "off", "custom" (night_from -> night_to, local time) or "sunset" (needs latitude/longitude).
+schedule = "custom"
+night_from = "22:00"
+night_to = "07:00"
+# latitude = 0.0
+# longitude = 0.0

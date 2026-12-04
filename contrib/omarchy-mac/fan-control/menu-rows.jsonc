@@ -1,0 +1,3 @@
+  // Fan boost (m5pro-linux contrib/omarchy-mac/fan-control): both fans at a fixed speed for 10 minutes (default 50% of the fan's range; change
+  // it in ~/.config/m5pro-fan/boost), then the SMC drives them again. Row shows a check mark while the boost is on.
+  "system.fan-boost": {"icon":"󰈐","label":"Fan boost","aliases":["fan","fans","cooling","cool down"],"description":"Run both fans at a set speed for 10 minutes","checked":"m5pro-fan is-on","action":"m5pro-fan toggle"}

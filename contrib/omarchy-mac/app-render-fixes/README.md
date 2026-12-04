@@ -13,6 +13,10 @@ Scope: generic (Omarchy on Apple Silicon with the native Gallium GL session). St
   for quickshell), so every Qt Quick app uses the software scenegraph, which cannot draw QtMultimedia `VideoOutput` frames (the
   recorder reads the QVideoSink, not the screen). The launcher overrides it with `QT_QUICK_BACKEND=rhi QSG_RHI_BACKEND=opengl`
   (log shows `createTexturesFromMemory ... Format_NV12` only then; Vulkan works too). Do not change the session variable.
+  2026-11-25: switched to `QSG_RHI_BACKEND=vulkan`. On the tip-hwrq4b session Mesa, Qt's wayland-egl integration fails
+  (`qt.qpa.wayland: EGL not available`, then `QRhiGles2: Failed to create context` and an abort). glvnd loads
+  `libEGL_aurora.so.0` and unloads it again, although `eglinfo` in the same environment works; under investigation.
+  Backup of the OpenGL launcher: `~/.local/share/m5pro-backups/monologue.desktop.opengl-20261125`.
   Undo: `rm ~/.local/share/applications/monologue.desktop`. Applies to any Qt Quick app with video (`monologue` on the command
   line directly still needs `QT_QUICK_BACKEND=rhi`).
 

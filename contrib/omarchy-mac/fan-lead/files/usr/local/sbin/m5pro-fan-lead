@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+"""m5pro-fan-lead: run the J716s fans ahead of the SoC heat under sustained load, the way High Power mode does on macOS.
+
+  m5pro-fan-lead run [--once]      the service loop (root; systemd unit m5pro-fan-lead.service)
+  m5pro-fan-lead status            what it would do now, read-only
+
+Active only on AC in the `performance` platform profile (Omarchy's power-profile menu); otherwise the SMC drives the
+fans. While active it leads the SMC's own curve on any load, CPU-only or GPU: the fans follow the predicted hottest SoC
+die temperature (the hottest of the kernel's guard channels, the hwmon temp*_input that have a temp*_crit: TCMb, the
+CPU cluster maximum and the TVD* die sensors on the J716s; TCMb alone on a kernel without them), smoothed, plus its rise
+over the last 10 s projected LEAD_S ahead, from the fans' minimum at START_C to FULL_PERMILLE of their range at FULL_C,
+never lower than what the SMC is spinning them at when it starts. Below RELEASE_C for HOLD_S it hands them back.
+
+Safety is the kernel's (j716s-fan-control: hwmon fan*_target with a lease and a guard), not this tool's:
+- a target lapses fan_lease_s (120 s) after the last write; this loop rewrites every 10 s, so a dead loop costs at
+  most two minutes at the last speed, after which the SMC has the fans again;
+- at the guard temperature (device tree apple,fan-guard-millicelsius, 90 C, hwmon tempN_crit) the driver runs every
+  fan at its maximum and refuses targets (EAGAIN) until the hottest guard channel is below tempN_crit_hyst (80 C);
+  this tool waits and takes the fans over again from there;
+- the driver clamps targets to each fan's own minimum..maximum (F*Mn/F*Mx); suspend, shutdown, unbind hand back.
+This tool only ever raises the fans above the SMC's choice; it never holds them below it.
+"""
+import glob, json, os, signal, sys, time
+
+START_C, FULL_C, RELEASE_C = 62.0, 86.0, 58.0     # curve start/top on the predicted hotspot; hand back below RELEASE_C
+FULL_PERMILLE = 1000                               # share of min..max at FULL_C
+LEAD_S, RISE_WINDOW_S = 10.0, 10.0                 # project the hotspot's recent rise this far ahead
+SMOOTH = 0.3                                       # EMA weight of each 2 s sample (TCMb jumps 2-3 C between reads)
+HOLD_S, PERIOD_S, REWRITE_S, STEP_RPM = 30.0, 2.0, 10.0, 150
+
+
+def rd(p, default=None):
+    try:
+        with open(p) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def hwmon():
+    if os.environ.get("M5PRO_FAN_HWMON"):          # a fake hwmon directory, for tests
+        return os.environ["M5PRO_FAN_HWMON"]
+    for d in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+        if rd(d + "/name") == "macsmc_hwmon":
+            return d
+    sys.exit("m5pro-fan-lead: no macsmc_hwmon")
+
+
+def temp_input(d, label):
+    for f in glob.glob(d + "/temp*_label"):
+        if rd(f) == label:
+            return f[:-len("label")] + "input"
+    return None
+
+
+def die_inputs(d):
+    """The SoC/CPU die channels: the kernel's fan guard channels (a temp*_crit next to the input), else TCMb."""
+    found = sorted(f[:-len("crit")] + "input" for f in glob.glob(d + "/temp*_crit"))
+    found = [f for f in found if os.path.exists(f)]
+    if found:
+        return found
+    tcmb = temp_input(d, "TCMb")
+    return [tcmb] if tcmb else []
+
+
+def read_c(path):
+    """A channel in C, or None: a powered-down sensor reads ENODATA, a missing one nothing."""
+    v = rd(path)
+    return int(v) / 1000 if v and v.lstrip("-").isdigit() else None
+
+
+def active_reason():
+    if os.environ.get("M5PRO_FAN_LEAD_FORCE"):     # tests: as if on AC in performance
+        return True, "forced"
+    prof = (rd(next(iter(glob.glob("/sys/class/platform-profile/*/profile")), ""), "") or "")
+    ac = rd("/sys/class/power_supply/macsmc-ac/online", "0") == "1"
+    if prof != "performance":
+        return False, f"profile {prof or 'unknown'}"
+    if not ac:
+        return False, "on battery"
+    return True, "AC, performance"
+
+
+class Lead:
+    def __init__(self):
+        self.d = hwmon()
+        self.dies = die_inputs(self.d)
+        if not self.dies:
+            sys.exit("m5pro-fan-lead: no SoC die temperature channel")
+        self.fans = [n for n in (1, 2) if os.path.exists(f"{self.d}/fan{n}_target")]
+        self.hist = []          # (time, smoothed C)
+        self.ema = None
+        self.held = {}          # fan -> rpm we last wrote
+        self.last_write = 0.0
+        self.cool_since = None
+        self.refused = False    # the last write was refused (the guard holds the fans): log that once
+
+    def temp(self):
+        """The hottest readable die channel in C, None when none reads."""
+        temps = [t for t in map(read_c, self.dies) if t is not None]
+        return max(temps) if temps else None
+
+    def predicted(self, now, t):
+        self.ema = t if self.ema is None else self.ema + SMOOTH * (t - self.ema)
+        self.hist = [(a, b) for a, b in self.hist if now - a <= RISE_WINDOW_S] + [(now, self.ema)]
+        a0, t0 = self.hist[0]
+        rise = (self.ema - t0) / (now - a0) if now - a0 >= 2 else 0.0
+        # Never below the raw reading: a fast rise must not be hidden by the smoothing.
+        return max(t, self.ema + max(0.0, rise) * LEAD_S), rise
+
+    def fan(self, n, k):
+        return int(rd(f"{self.d}/fan{n}_{k}", "0") or 0)
+
+    def want(self, n, tp):
+        lo, hi = self.fan(n, "min"), self.fan(n, "max")
+        share = min(1.0, max(0.0, (tp - START_C) / (FULL_C - START_C))) * FULL_PERMILLE / 1000
+        return int(lo + (hi - lo) * share)
+
+    def write(self, n, rpm):
+        try:
+            with open(f"{self.d}/fan{n}_target", "w") as f:
+                f.write(str(rpm))
+            self.refused = False
+            return True
+        except OSError as e:
+            # EAGAIN: guard temperature reached, the driver holds every fan at its maximum; others: not writable.
+            if not self.refused:
+                print(f"fan{n} target {rpm}: {e.strerror or e}", flush=True)
+            self.refused = True
+            return False
+
+    def release(self):
+        for n in list(self.held):
+            self.write(n, 0)
+        self.held.clear()
+
+    def step(self):
+        now = time.monotonic()
+        t = self.temp()
+        on, why = active_reason()
+        if t is None or not on:
+            if self.held:
+                print(f"release: {why if on is False else 'no die temperature reading'}", flush=True)
+                self.release()
+            return
+        tp, rise = self.predicted(now, t)
+        if tp < RELEASE_C:
+            self.cool_since = self.cool_since or now
+            if self.held and now - self.cool_since >= HOLD_S:
+                print(f"release: {t:.1f} C", flush=True)
+                self.release()
+            if not self.held:
+                return
+        else:
+            self.cool_since = None
+        if tp < START_C and not self.held:
+            return
+        due = now - self.last_write >= REWRITE_S
+        for n in self.fans:
+            rpm = max(self.want(n, tp), self.fan(n, "min"))
+            if n not in self.held:
+                rpm = max(rpm, self.fan(n, "input"))      # taking over: never below the SMC's current speed
+            if due or abs(rpm - self.held.get(n, 0)) >= STEP_RPM:
+                if self.write(n, rpm):
+                    self.held[n] = rpm
+                else:
+                    self.held.pop(n, None)
+        if due:
+            self.last_write = now
+            print(f"die {t:.1f} C rise {rise:+.2f} C/s predicted {tp:.1f} C fans {self.held}", flush=True)
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    lead = Lead()
+    if cmd == "status":
+        on, why = active_reason()
+        t = lead.temp()
+        print(json.dumps({"active": on, "why": why, "die_C": t,
+                          "channels": {rd(p[:-len("input")] + "label", p): read_c(p) for p in lead.dies},
+                          "fans": {n: {"rpm": lead.fan(n, "input"), "target": lead.fan(n, "target"),
+                                       "would_set": lead.want(n, t) if t and t >= START_C else 0} for n in lead.fans},
+                          "writable": all(os.access(f"{lead.d}/fan{n}_target", os.W_OK) for n in lead.fans)}))
+        return
+    if cmd != "run":
+        sys.exit(__doc__)
+    def stop(*_):
+        lead.release()
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    try:
+        while True:
+            lead.step()
+            if "--once" in sys.argv:
+                break
+            time.sleep(PERIOD_S)
+    finally:
+        lead.release()
+
+
+if __name__ == "__main__":
+    main()

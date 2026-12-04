@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# m5pro-bt-visible: let a phone or keyboard pair TO this Mac for a short window, then put everything back.
+#   m5pro-bt-visible [--seconds N] [--auto]     default 120 s
+# Why: Omarchy's Bluetooth panel only starts pairings from the Mac (bluetoothctl pair) and never makes the Mac
+# discoverable or pairable, and nothing registers a pairing agent for the codes. This makes both true for N seconds.
+#   default  : bt-agent -c DisplayYesNo, in this terminal: a passkey comparison asks you yes/no here.
+#   --auto   : bt-agent -c NoInputNoOutput: accepts any "just works" pairing from anyone in range for the window.
+# On exit (also Ctrl-C): agent stopped, discoverable and pairable back to what they were.
+set -u
+secs=120; cap=DisplayYesNo
+while [ $# -gt 0 ]; do case $1 in --seconds) secs=$2; shift 2;; --auto) cap=NoInputNoOutput; shift;; *) sed -n '2,10p' "$0"; exit 2;; esac; done
+command -v bt-agent >/dev/null || { echo "bt-agent missing (package bluez-tools)" >&2; exit 1; }
+was_p=$(bluetoothctl show | sed -n 's/.*Pairable: //p'); was_d=$(bluetoothctl show | sed -n 's/.*Discoverable: //p')
+restore() { kill "${apid:-0}" 2>/dev/null; bluetoothctl discoverable "$was_d" >/dev/null; bluetoothctl pairable "$was_p" >/dev/null; echo "restored: pairable $was_p, discoverable $was_d"; }
+trap restore EXIT INT TERM
+bluetoothctl power on >/dev/null
+bluetoothctl discoverable-timeout "$secs" >/dev/null
+bluetoothctl pairable on >/dev/null; bluetoothctl discoverable on >/dev/null
+bt-agent -c "$cap" & apid=$!
+echo "visible as '$(bluetoothctl show | sed -n 's/.*Alias: //p')' for $secs s (agent $cap). Pair from the other device now."
+sleep "$secs"

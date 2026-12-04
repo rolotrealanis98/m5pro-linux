@@ -1,5 +1,12 @@
 # airpods-control
 
+> **Superseded (2026-12-01) by [Pods](https://github.com/superultrainc/pods)**, packaged by Omarchy: `omarchy pkg add pods`
+> (aarch64 build in the stable repo). It covers everything below, adds the AAP microphone at 64 kHz without the headset
+> profile, auto connect and the `superwhisper.pods` bar widget. Only one AAP client can hold the AirPods, so on the MacBook
+> `airpods-control.service` and `airpods-aapd.service` are disabled, and Pods' `setup-user` needs BlueZ
+> `Experimental = true` (set; backup `/etc/bluetooth/main.conf.before-pods`). Undo: `omarchy pkg drop pods`, then
+> re-enable those two user units. Kept here for reference only.
+
 AirPods noise control from Linux: `airpods-mode anc|transparency|adaptive|off`, plus battery (case and each bud), ear detection and conversation awareness. Targets the owner's **AirPods Pro** first; **AirPods Max** also works by the protocol (single "headphones" battery, no adaptive).
 
 - Scope: `generic`. Status: `staged` (install, undo and the DeviceID step verified in an Arch Linux ARM aarch64 container; the optional LibrePods build is NOT verified (container build did not finish); AAP traffic not yet tried against real AirPods). Upstream: none/personal (protocol knowledge from LibrePods; nothing to send them).

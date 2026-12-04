@@ -1,0 +1,32 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# m5pro-gamebench NAME SECONDS [--skip S] -- CMD...   (as root, on the J716s with a live Hyprland session)
+# Runs CMD as the desktop user in the live session for at most SECONDS, logs Wayland client traffic (frame cadence = wl_surface.commit
+# times) and samples once a second: hottest die channel, fans, system power, GPU firmware power and budget. Then prints a summary line.
+# Output: $GB_OUT (default /var/tmp/gamebench)/NAME.{csv,wl,log,sum}
+set -u
+OUT=${GB_OUT:-/var/tmp/gamebench}; mkdir -p "$OUT"; chmod 777 "$OUT"
+name=$1; secs=$2; shift 2; skip=4
+[ "${1:-}" = --skip ] && { skip=$2; shift 2; }
+[ "${1:-}" = -- ] && shift
+[ "$(uname -r)" = "${GB_KERNEL:-7.3.0-gccd8d4ac1ab1}" ] || { echo "kernel $(uname -r) is not the benchmark kernel" >&2; exit 3; }
+HW=$(grep -l '^macsmc_hwmon$' /sys/class/hwmon/hwmon*/name | head -1 | xargs dirname)
+DIE=$(for f in $HW/temp*_crit; do echo "${f%_crit}_input"; done)
+sample() {
+  echo "t,die_max_c,fan1_rpm,fan2_rpm,sys_w,heatpipe_w,gpu_mw,budget_mw,profile" > "$OUT/$name.csv"
+  while :; do
+    m=0; for f in $DIE; do v=$(<"$f"); [ "$v" -gt "$m" ] && m=$v; done
+    fr=$(grep -m1 -o 'gpu_power_mw=[0-9]* power_budget_mw=[0-9]*' /sys/kernel/debug/aurora-g17/firmware_reports)
+    g=${fr#gpu_power_mw=}; g=${g%% *}; b=${fr##*=}
+    echo "$(date +%s.%N),$((m/1000)),$(<$HW/fan1_input),$(<$HW/fan2_input),$(( $(<$HW/power1_input)/1000000 )),$(( $(<$HW/power4_input)/1000000 )),$g,$b,$(powerprofilesctl get)" >> "$OUT/$name.csv"
+    sleep 1
+  done
+}
+sample & SP=$!
+trap 'kill $SP 2>/dev/null' EXIT
+rm -f "$OUT/$name.wl"; : > "$OUT/$name.wl"; chmod 666 "$OUT/$name.wl"
+t0=$(date +%s.%N)
+/root/sitting-tools/sess.sh bash -c 'WAYLAND_DEBUG=client exec timeout --foreground -k 5 '"$secs"' "$@" 2>>'"$OUT/$name.wl"' >'"$OUT/$name.log" bench "$@"
+t1=$(date +%s.%N)
+kill $SP 2>/dev/null; wait $SP 2>/dev/null
+python3 -I /usr/local/bin/m5pro-gamebench-sum "$OUT" "$name" "$t0" "$t1" "$skip" | tee "$OUT/$name.sum"

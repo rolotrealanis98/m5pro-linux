@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# m5pro-bt-check: read-only Bluetooth state for the pairing test: controller, who can pair, agents, known devices, panel version.
+# Device names are printed (the owner's); MACs are cut to the last two bytes.
+set -u
+mac() { sed -E 's/([0-9A-F]{2}:){4}/xx:xx:xx:xx:/I'; }
+echo "== bluez"; pacman -Q bluez bluez-utils bluez-tools 2>/dev/null | sed 's/^/   /'; systemctl is-active bluetooth | sed 's/^/   service: /'
+rfkill list bluetooth 2>/dev/null | sed 's/^/   /'
+echo "== controller (what a phone sees)"
+timeout 4 bluetoothctl show 2>/dev/null | grep -E 'Powered|PowerState|Discoverable|Pairable|Alias|Class|Roles' | mac | sed 's/^\t/   /'
+echo "   note: Pairable/Discoverable 'no' means a phone cannot start a pairing with this Mac; pairing started from the Mac works."
+echo "== agents"
+pgrep -a -x bt-agent >/dev/null && pgrep -a -x bt-agent | sed 's/^/   /' || echo "   no bt-agent running"
+pgrep -a -f 'bluetoothctl' | grep -v pgrep | sed 's/^/   /' || true
+grep -n -E 'bluetoothctl (pair|connect|trust)' /usr/share/omarchy/bin/omarchy-bluetooth-device | sed 's/^/   panel runs: /' | head -4
+echo "== known devices"
+timeout 4 bluetoothctl devices 2>/dev/null | mac | sed 's/^/   /'
+for a in $(timeout 4 bluetoothctl devices 2>/dev/null | awk '{print $2}'); do
+  timeout 3 bluetoothctl info "$a" 2>/dev/null | grep -E 'Name|Paired|Bonded|Trusted|Connected|Battery|Icon' | tr '\n' ' ' | sed 's/\t/ /g' | mac | sed 's/^/   /'; echo
+done
+echo "== panel plugin"
+P=/usr/share/omarchy/shell/plugins/panels/bluetooth; [ -d $P ] && (cd $P && sha256sum Panel.qml Model.js 2>/dev/null | cut -c1-12,65- | sed 's/^/   /'); ls ~/.config/omarchy/plugins 2>/dev/null | sed 's/^/   user plugin: /'
+echo "== recent bluetoothd"; journalctl -b -u bluetooth --no-pager 2>/dev/null | tail -5 | mac | sed 's/^/   /'

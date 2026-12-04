@@ -1,0 +1,29 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# m5pro-steam [steam args]: start Valve's native arm64 Steam client inside a muvm microVM (4 KiB pages).
+# The host has 16 KiB pages and steamrtarm64/steam is linked for 4 KiB (LOAD alignment 0x1000): it segfaults on the host.
+# Guest RAM: M5PRO_STEAM_MEM_MIB (default 24576 = 24 GiB of 44 GiB; muvm hands pages out on demand and takes them back through the balloon).
+# Guest VRAM figure reported to games: M5PRO_STEAM_VRAM_MIB (default 16384).
+# GPU: started through m5pro-muvm-gpu (contrib/omarchy-mac/muvm-gpu), which gives the guest the Apple GPU: arm64 processes (the Steam
+# client) over the asahi DRM native context, x86 games under FEX over Venus (M5PRO_MUVM_X86=native for the x86_64 Borealis build).
+# M5PRO_STEAM_NO_GPU=1 falls back to plain muvm with software rendering. Only one muvm VM per user: whichever starts first owns the GPU setup.
+set -eu
+[ "$(id -u)" != 0 ] || { echo "m5pro-steam: run as the desktop user" >&2; exit 1; }
+mem=${M5PRO_STEAM_MEM_MIB:-24576}; vram=${M5PRO_STEAM_VRAM_MIB:-16384}
+runner=(m5pro-muvm-gpu)
+if [ "${M5PRO_STEAM_NO_GPU:-0}" = 1 ] || ! command -v m5pro-muvm-gpu >/dev/null; then
+  unset LD_LIBRARY_PATH LIBGL_DRIVERS_PATH GBM_BACKENDS_PATH VK_ICD_FILENAMES VK_DRIVER_FILES __EGL_VENDOR_LIBRARY_FILENAMES \
+        __GLX_VENDOR_LIBRARY_NAME MESA_LOADER_DRIVER_OVERRIDE GLIBC_TUNABLES ASAHI_M5_BRINGUP ASAHI_M5_NATIVE_AS ASAHI_M5_RQ_INSTANCES \
+        ASAHI_M5_RQ_CANDIDATE_API ASAHI_M5_NATIVE_RT
+  runner=(muvm)
+fi
+# Steam is an X11 client: Hyprland starts Xwayland on :0 but does not export DISPLAY into every launcher environment.
+export DISPLAY=${DISPLAY:-:0}
+# One instance only: a second launch while Steam runs would collide on ~/.steam/steam.pid.
+if pgrep -u "$(id -u)" -x muvm >/dev/null && pgrep -u "$(id -u)" -f steamrtarm64 >/dev/null; then
+  echo "m5pro-steam: Steam is already running" >&2; exit 0
+fi
+# Steam renders through Xwayland, which Omarchy runs unscaled (xwayland force_zero_scaling): without this its UI is tiny on the
+# 3456x2234 panel (the variable alone was not enough with the GPU wrapper on 2026-11-26, so -forcedesktopscaling too). Use the Hyprland scale of the focused monitor (override: M5PRO_STEAM_SCALE).
+scale=${M5PRO_STEAM_SCALE:-$(hyprctl monitors -j 2>/dev/null | python3 -c 'import json,sys; m=[x for x in json.load(sys.stdin) if x.get("focused")] or [None]; print(m[0]["scale"] if m[0] else 1)' 2>/dev/null || echo 1)}
+exec "${runner[@]}" --mem="$mem" --vram="$vram" -e STEAM_FORCE_DESKTOPUI_SCALING="$scale" ${M5PRO_STEAM_MUVM_ARGS:-} -- steam -forcedesktopscaling "$scale" "$@"
