@@ -1,6 +1,8 @@
 # J716 audio profile for the 16-inch MacBook Pro (M5 Pro/Max), in the shape omarchy-pkgs' aurora-audio carries J616s:
 # extra files on top of aurora-audio / alsa-ucm-conf-aurora. Files from the repo (`../mk-source.sh aurora-audio-j716`).
 #
+# pkgrel 2 (2026-11-24): j716/Headphones.conf follows alsa-ucm-conf-asahi #26 (headset preamp fixed at +10 dB, the
+# input volume drives only the PGA); capture only, not yet run on the J716s (contrib/pending/speakers-upd/NOTES.md).
 # CARRIES (J716s-tested, silent checks; the jack and the mic array were run on hardware, the HiFi UCM is the one the speakers open):
 #   UCM        MacBook Pro J716.conf, j716/{HiFi,Headphones}.conf          (macaudio card AppleJ716: speakers + jack)
 #   UCM (mic)  aop_audio/MacBook Pro J716 High-Power Audio Interface.conf, aop_audio/j716s/HiFi.conf   (AppleJ716HPAI, 3 capsules)
@@ -16,7 +18,7 @@
 # (card names AppleJ716 and AppleJ716HPAI come from it).
 pkgname=aurora-audio-j716
 pkgver=0.1.0
-pkgrel=1
+pkgrel=2
 pkgdesc='J716 (MacBook Pro 16-inch M5 Pro/Max) UCM, jack, Bluetooth and microphone-array profiles for Aurora audio'
 arch=(any)
 url='https://github.com/RolandoT98/m5pro-linux'

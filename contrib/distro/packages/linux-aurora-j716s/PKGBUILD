@@ -44,6 +44,11 @@ options=('!strip')
 source=("linux::git+https://github.com/rolotrealanis98/linux.git#commit=${_commit}"
         validate-config.py linux-aurora-j716s.config linux-aurora-j716s.preset)
 sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP')   # updpkgsums before publishing; the git source is pinned by _commit
+# LOCAL-SOURCE SWITCH (build-test only, for while the branch is not pushed): J716S_LOCAL_SRC=/path/linux-<commit>.tar.zst, a
+# `git archive --prefix=linux/ $_commit` of the branch. Unset (the default) keeps the upstream URL above.
+if [[ -n ${J716S_LOCAL_SRC:-} ]]; then
+  source[0]="linux-local.tar.zst::file://$J716S_LOCAL_SRC"
+fi
 
 # Kbuild takes ARCH literally and knows arm64, not aarch64.
 export ARCH=arm64
@@ -55,7 +60,7 @@ export KBUILD_BUILD_TIMESTAMP="$(date -Ru${SOURCE_DATE_EPOCH:+d @$SOURCE_DATE_EP
 _rust=1.99.1
 _make() {
   RUSTUP_TOOLCHAIN=$_rust RUSTFMT="$(rustup which --toolchain $_rust rustfmt)" \
-    make LLVM=1 BINDGEN="$srcdir/$_srcname/tools/aurora-bindgen/bin/bindgen" LOCALVERSION= "$@"
+    make LLVM=1 BINDGEN="$srcdir/$_srcname/tools/aurora-bindgen/build/bin/bindgen" LOCALVERSION= "$@"
 }
 
 _check_kernelrelease() {

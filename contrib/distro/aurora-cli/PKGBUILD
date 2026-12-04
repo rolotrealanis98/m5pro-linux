@@ -20,8 +20,13 @@ conflicts=(m5pro-boot)
 provides=("m5pro-boot=$pkgver")
 backup=(etc/m5pro/boot.conf)
 install=m5pro-boot-cli.install
-source=(m5pro-boot tests/test_m5pro_boot.py boot.conf hooks/96-m5pro-boot.hook systemd/m5pro-boot-confirm.service
-        systemd/m5pro-boot-selftest.service README.md)   # makepkg links each by basename into $srcdir
+# A plain "dir/file" source entry is looked up by its basename in the PKGBUILD directory and fails (dist10 build, 2026-11-24:
+# "test_m5pro_boot.py was not found"), so files in subdirectories are given as name::file:// URIs (makepkg runs with $PWD = this directory).
+source=(m5pro-boot boot.conf README.md
+        "test_m5pro_boot.py::file://$PWD/tests/test_m5pro_boot.py"
+        "96-m5pro-boot.hook::file://$PWD/hooks/96-m5pro-boot.hook"
+        "m5pro-boot-confirm.service::file://$PWD/systemd/m5pro-boot-confirm.service"
+        "m5pro-boot-selftest.service::file://$PWD/systemd/m5pro-boot-selftest.service")
 sha256sums=(SKIP SKIP SKIP SKIP SKIP SKIP SKIP)   # updpkgsums before a release
 
 check() {

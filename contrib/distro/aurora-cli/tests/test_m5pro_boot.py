@@ -351,6 +351,18 @@ class TestRollbackAndStatus(Base):
         self.assertEqual(j["running_file"], "boot.bin.prev")
         self.assertEqual(j["running_payload"]["sha256"], mb.sha(self.good)[:12])
 
+    def test_windows_bin_is_known_reported_and_never_touched(self):
+        w = self.e.esp / "m1n1/windows.bin"
+        w.write_bytes(self.good)
+        before = mb.sha(w.read_bytes())
+        rc, out = self.e.run("status", "--json")
+        j = json.loads(out)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(j["files"]["windows.bin"]["sha256"], before)
+        self.assertNotIn("stray", out)
+        self.e.run("rollback", "--to", "prev", "--apply")
+        self.assertEqual(mb.sha(w.read_bytes()), before)
+
     def test_status_flags_stray_missing_prev_and_stale_kernel(self):
         (self.e.esp / "m1n1/boot.bin.prev").unlink()
         (self.e.esp / "m1n1/boot.bin.old").write_bytes(b"x")

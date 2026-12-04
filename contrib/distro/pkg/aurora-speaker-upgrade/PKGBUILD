@@ -1,31 +1,31 @@
 # Maintainer: m5pro-linux
-# Moves the speakers to speakerguardd v2 with this Mac's own tuning (reads the macOS System volume
-# read only, or Apple's restore image; nothing from Apple is packaged). Ships disabled.
+# Moves the speakers to speakerguardd v2 with the tuning of Apple's pinned macOS 27.2 restore image and this
+# Mac's own per-unit values (ADT, speaker ID); nothing from Apple is packaged. Ships disabled.
 #
-# Source recipe: aurora-silicon/alarm-aurora packages/aurora-speaker-upgrade @ 282881f37c86 (pkgrel
-# 0.15), same speakerguardd pin as pkg/speakerguardd-v2 (04169c44); only the header, pkgrel
-# (16, as omarchy-m5) and the dropped Aurora package group differ, as in betizzel/omarchy-m5
-# installer/recipes/aurora-speaker-upgrade-upstream @ b23d9630. The tool needs liblzfse for
-# LZFSE-compressed macOS files; Arch Linux ARM has none, alarm-aurora packages/lzfse builds it
-# (optdepends below; the recipe is lzfse/PKGBUILD in this folder, built with makepkg in an Arch Linux ARM container
-# 2026-11-16, check() passed). Built, not installed or run on the MacBook.
+# Source recipe: aurora-silicon/alarm-aurora packages/aurora-speaker-upgrade @ 9eb3744a8cdd (pkgrel 0.25, pin
+# b3aaa4a7), with the same speakerguardd pin as pkg/speakerguardd-v2 (main 9065b232: adds #253/#255, the
+# installer's vendored restore-image reader). Differs from alarm-aurora in the header, pkgrel (18, after our 17),
+# no Aurora package group, and no preset or install script: alarm-aurora now enables the boot unit by preset,
+# this package still ships it disabled (the J716s was switched by hand on 2026-11-15).
+# What changed for the J716s since 0.1-17 (pin 04169c44): the tuning comes only from the pinned restore image
+# (speakerguardd#248: routes 0, 1, 3 and --route/--macos-build/--collection removed), so python-cryptography
+# (AEA decryption) is now required and lzfse is needed for any collect. The J716s's limits old vs new:
+# contrib/pending/speakers-upd/NOTES.md. Arch Linux ARM has no lzfse; the recipe is lzfse/PKGBUILD here.
 pkgname=aurora-speaker-upgrade
 pkgver=0.1
-pkgrel=17
-pkgdesc='Move the speakers to speakerguardd v2 with this Mac'"'"'s own tuning (preview, ships disabled; the legacy protection stays the default, --revert goes back)'
+pkgrel=18
+pkgdesc='Move the speakers to speakerguardd v2 with the pinned macOS restore image'"'"'s tuning and this Mac'"'"'s calibration (ships disabled; the legacy protection stays installed, --revert goes back)'
 arch=('any')
 url='https://github.com/aurora-silicon/speakerguardd/tree/v2/packaging/upgrade'
 license=('MIT')
-_commit=04169c4470650f8e2554db70d4072fb92e484138
+_commit=9065b232fb8538fce6ca82df6b2a8456adcf337b
 makedepends=('git' 'make' 'python' 'python-cryptography')
-# python-cryptography is imported lazily, only by aea_ro (route 2, Apple's restore image over HTTP); route 1 (the Mac's own
-# System volume) never loads it. Optional here so a root with stale sync databases needs no new binary package for route 1.
-depends=('python' 'util-linux' 'alsa-utils' 'systemd')
+depends=('python' 'python-cryptography' 'util-linux' 'alsa-utils' 'systemd')
 # The switch needs speakerguardd v2; without it the tool refuses and the
-# legacy protection keeps the speakers.
-optdepends=('python-cryptography: route 2 (Apple'"'"'s restore image, AEA decryption)'
-            'speakerguardd-v2: the protection it switches to'
-            'lzfse: route 2 (Apple'"'"'s restore image) and LZFSE-compressed macOS files')
+# legacy protection keeps the speakers. Without lzfse the restore image cannot
+# be read: the tool refuses and the speakers stay as they are.
+optdepends=('speakerguardd-v2: the protection it switches to'
+            'lzfse: reading the pinned macOS restore image (required for a collect or a switch)')
 source=("speakerguardd::git+https://github.com/aurora-silicon/speakerguardd.git#commit=$_commit")
 sha256sums=('SKIP')
 check() {

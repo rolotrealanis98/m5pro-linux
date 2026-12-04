@@ -30,9 +30,14 @@ makedepends=('git' 'clang' 'lld' 'llvm' 'rustup' 'make' 'python')
 options=('!strip' '!debug')
 source=("aura::git+https://github.com/rolotrealanis98/aura.git#commit=$_commit")
 sha256sums=('SKIP')
+# LOCAL-SOURCE SWITCH (build-test only, for while the branch is not pushed): AURA_LOCAL_SRC=/path/aura-<commit>.tar.zst, a
+# `git archive --prefix=aura/ $_commit` of the branch. Unset (the default) keeps the upstream URL above.
+if [[ -n ${AURA_LOCAL_SRC:-} ]]; then
+  source[0]="aura-local.tar.zst::file://$AURA_LOCAL_SRC"
+fi
 
 prepare() {
-  [[ $(git -C aura rev-parse HEAD) == "$_commit" ]]
+  [[ -n ${AURA_LOCAL_SRC:-} ]] || [[ $(git -C aura rev-parse HEAD) == "$_commit" ]]
   rustup toolchain install 1.99.1 --profile minimal --target aarch64-unknown-none-softfloat
 }
 

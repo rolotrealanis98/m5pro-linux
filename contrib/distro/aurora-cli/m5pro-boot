@@ -26,6 +26,7 @@ VERSION = "0.1.0"
 BOOT, PREV, B2, KG = "boot.bin", "boot.bin.prev", "boot.bin.b2", "boot.bin.known-good"
 SLOTS = (BOOT, PREV, B2, KG)
 TRANSIENT = ("boot.bin.new", "boot.bin.prev.new")
+WINDOWS = "windows.bin"   # the Windows-on-J716s payload: lives beside the slots, belongs to another tool; read and reported, never written
 SLOT_ALIAS = {"boot": BOOT, "boot.bin": BOOT, "prev": PREV, "boot.bin.prev": PREV, "b2": B2, "boot.bin.b2": B2,
               "known-good": KG, "boot.bin.known-good": KG}
 SELFTEST = "m5.selftest=1"
@@ -798,6 +799,15 @@ def status(ctx):
                     e["unparsed"] = str(ex)
                     (s["problems"] if n in (BOOT, PREV) else s["notes"]).append(f"{n} does not parse as a payload: {ex}")
             s["files"][n] = e
+        wf = esp.d / WINDOWS
+        if wf.is_file():
+            e = {"size": wf.stat().st_size, "sha256": file_sha(wf), "owner": "windows tooling: never written by m5pro-boot"}
+            try:
+                e.update({k: v for k, v in payload_facts(wf.read_bytes()).items() if k in ("loader", "board")})
+            except Refused as ex:
+                e["unparsed"] = str(ex)
+                s["notes"].append(f"{WINDOWS} does not parse as a payload: {ex}")
+            s["files"][WINDOWS] = e
         stray = [n for n in esp.names() if n not in SLOTS and n not in TRANSIENT]
         if stray:
             s["problems"].append(f"stray payload(s) on the ESP: {', '.join(stray)} (ESP-POLICY.md: at most four)")
