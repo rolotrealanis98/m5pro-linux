@@ -1,0 +1,13 @@
+# m5pro-update-guard: before the first package change of an update, copy the user-level customizations (shell plugins, hypr
+# bindings, ~/.local/bin scripts) so the post-update check has a baseline. Runs as the desktop user, never aborts the transaction.
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Package
+Target = *
+
+[Action]
+Description = m5pro: baseline of the user customizations...
+When = PreTransaction
+Exec = /usr/local/sbin/m5pro-update-guard-as-user snapshot-pre

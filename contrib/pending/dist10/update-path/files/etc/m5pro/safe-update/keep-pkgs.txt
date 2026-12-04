@@ -1,0 +1,26 @@
+# keep-pkgs.txt - generated from INVENTORY.md pkg: rows: packages the update's orphan step must not remove
+# (regenerate: grep -o 'pkg:[A-Za-z0-9._+-]*' contrib/omarchy-mac/INVENTORY.md | cut -d: -f2 | sort -u)
+alsa-ucm-conf-asahi
+apfs-fuse-git
+aurora-camera-denoise
+aurora-speaker-upgrade
+bluez-obex
+hyprland-m5pro
+kmlink
+libfprint-git
+libical
+libimobiledevice
+libva-utils
+libxml2-legacy
+lzfse
+NAME
+omarchy-power-profiles-daemon
+patchelf
+speakerguardd-v2
+speakersafetyd
+swift-bin
+triforce-lv2
+usbmuxd
+usbutils
+v4l2-relayd
+wtype

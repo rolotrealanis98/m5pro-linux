@@ -1,0 +1,64 @@
+# pkgrel 11 (staged 2026-11-24, not built on the Mac): the 2026-11-17 package (pkgrel 10) rebased onto camera-denoise main 6ae2f1d,
+# which brings aurora-silicon/camera-denoise #14 (camera profiles keyed on the sysfs sensor name, [sensor:imx958-uw]) and #18 (the
+# low-light frame-rate setting is put back after streaming), the two local patches:
+#   0001-post-stage-and-power-line  (the post stage and power-line, rebased, same content as pkgrel 10's patch)
+#   0002-data-a-J716s-profile       ([apple,j716s] = the imx958-uw values, for kernels without the sensor attribute)
+# The sensor key needs the apple-isp `device/sensor` attribute (linux #2216: commits 73a7a8513056 + 5ec8652d5852), which j716s-upstream-scan2 carries.
+pkgname=aurora-camera-denoise
+pkgver=0.1.0
+pkgrel=11
+pkgdesc='PipeWire filter that denoises the built-in camera on Apple silicon laptops, like macOS'
+arch=('aarch64')
+groups=('aurora-platform-apple-silicon')
+url='https://github.com/aurora-silicon/camera-denoise'
+license=('MIT')
+_commit=6ae2f1d8a64df50a205d101e28d0c3c5dc0de4b7
+depends=('glibc' 'pipewire')
+makedepends=('meson' 'ninja' 'systemd')
+install=aurora-camera-denoise.install
+backup=('etc/aurora-camera-denoise/denoise.conf')
+source=("$pkgname-$_commit.tar.gz::https://codeload.github.com/aurora-silicon/camera-denoise/tar.gz/$_commit"
+        '0001-post-stage-and-power-line-local-patch-0001.patch'
+        '0002-data-a-J716s-profile-for-kernels-without-the-sensor-.patch'
+        'm5pro-denoise.conf')
+sha256sums=('2898e549237c55edd84745f09481382c731a7b27698f488a74eaf57609f7df63'
+            '5ae27d8bbffd38fba73d780f14998a3ea9787f822e3cdf976cb24de85b9d661e'
+            '89e47b8602961fdc6242de7ffdcf36cf58ee7142542100b3ec33cdc76e103229'
+            'c34905c1b2017b2a8231a23c93f2384dc9cd41534cd3e5715d789385e7f6b52d')
+
+prepare() {
+  cd "camera-denoise-$_commit"
+  patch -Np1 -i ../0001-post-stage-and-power-line-local-patch-0001.patch
+  patch -Np1 -i ../0002-data-a-J716s-profile-for-kernels-without-the-sensor-.patch
+}
+
+build() {
+  # The binary looks for backends in $prefix/$libdir/aurora-camera-denoise, so
+  # libdir is set here rather than left to meson's guess.
+  arch-meson "camera-denoise-$_commit" build \
+    --libdir=lib \
+    -Ddaemon=enabled \
+    -Dgpu=disabled \
+    -Dsystemduserunitdir=/usr/lib/systemd/user
+  meson compile -C build
+}
+
+check() {
+  meson test -C build --print-errorlogs
+}
+
+package() {
+  meson install -C build --destdir "$pkgdir"
+  # Backends: cdn-backend-ave.so (the video encoder's temporal filter, used by
+  # default where the kernel has it) and cdn-backend-ane.so (the Neural Engine
+  # low-light stage, programs in /usr/share/aurora-camera-denoise/ane) install
+  # here; without them the filter uses the built-in CPU backend.
+  install -dm755 "$pkgdir/usr/lib/aurora-camera-denoise"
+  # On by default for every user, like the camera filtering on macOS. A user
+  # turns it off in denoise.conf or with systemctl --user mask.
+  install -Dm644 /dev/stdin "$pkgdir/usr/lib/systemd/user-preset/80-aurora-camera-denoise.preset" <<'PRESET'
+enable aurora-camera-denoise.service
+PRESET
+  install -Dm644 "$srcdir/m5pro-denoise.conf" "$pkgdir/etc/aurora-camera-denoise/denoise.conf"
+  install -Dm644 "camera-denoise-$_commit/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

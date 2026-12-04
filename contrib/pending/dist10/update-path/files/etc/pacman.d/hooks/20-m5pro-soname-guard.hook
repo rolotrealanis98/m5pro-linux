@@ -1,0 +1,13 @@
+# m5pro-update-guard: refuse an upgrade that drops a soname a held or hand-built program links (Hyprland 0.57.1 and its
+# libraries, /opt/mesa-aurora, Touch ID, speakers, camera). Nothing is installed when it refuses.
+[Trigger]
+Operation = Upgrade
+Type = Package
+Target = *
+
+[Action]
+Description = m5pro: checking held programs against the incoming libraries...
+When = PreTransaction
+Exec = /usr/local/sbin/m5pro-update-guard hook
+NeedsTargets
+AbortOnFail

@@ -1,7 +1,7 @@
 #!/bin/bash
 # encryption-3 prep, on the J716s as root, NO reboot: copy the running root into a LUKS2 image FILE (root-in-a-file rehearsal).
 # Writes only /var/lib/m5-enc3/root.img (+ loop/dm devices of its own). Reads / (read-only rsync, one file system).
-# Refuses unless free space on / covers the used size + 10% + 2 GiB. Chroot in a private mount namespace, private /dev
+# v2: excludes caches/rebuildable trees (see EXC); refuses unless free space covers the COPIED size + 10% + 6 GiB. Chroot in a private mount namespace, private /dev
 # (m5-chroot.sh; see the 2026-11-23 incident note there). Fixed non-secret passphrase: m5-enc3-passphrase.
 # usage: sudo ./enc3-prep.sh /var/tmp/m5-enc1-in/chroot-v4.tar.gz
 set -u
@@ -13,9 +13,15 @@ PASS=m5-enc3-passphrase; LOOP=
 [ -e "$IMG" ] && { echo "$IMG exists; bash $HERE/safe-rm.sh $D first"; exit 2; }
 command -v rsync >/dev/null || { echo "rsync is required"; exit 2; }
 USED=$(df -B1 --output=used / | tail -n 1 | tr -d ' '); FREE=$(df -B1 --output=avail / | tail -n 1 | tr -d ' ')
-NEED=$(( USED + USED / 10 + 2*1024*1024*1024 )); SIZE=$(( NEED + 512*1024*1024 ))
-echo "root used $((USED>>30)) GiB, free $((FREE>>30)) GiB, image $((SIZE>>30)) GiB"
-[ "$FREE" -gt $(( SIZE + 4*1024*1024*1024 )) ] || { echo "not enough free space for the rehearsal image (+4 GiB reserve); stop"; exit 2; }
+# v2 (2026-11-24): the rehearsal copy leaves out caches and rebuildable trees, otherwise 92 GiB used cannot fit in 63 GiB free.
+# The list is also the rsync exclude list below. Override with M5_ENC3_EXCLUDES="path1 path2 ..." (absolute, no trailing slash).
+EXC=${M5_ENC3_EXCLUDES:-"/var/cache /home/*/.cache /home/*/aur /home/*/.swiftpm /home/*/playback-linux /home/*/Tools /home/*/.local/share/mise /home/*/.config/xtool /root/build /root/.cache"}
+EXCARGS=(); EXU=0
+for p in $EXC; do for q in $p; do [ -e "$q" ] || continue; EXCARGS+=("--exclude=$q/"); n=$(du -xsb "$q" 2>/dev/null | cut -f1); EXU=$((EXU + ${n:-0})); done; done
+COPY=$(( USED - EXU )); [ "$COPY" -gt 0 ] || COPY=$USED
+NEED=$(( COPY + COPY / 10 + 2*1024*1024*1024 )); SIZE=$(( NEED + 512*1024*1024 ))
+echo "root used $((USED>>30)) GiB, excluded $((EXU>>30)) GiB, copied about $((COPY>>30)) GiB, free $((FREE>>30)) GiB, image (sparse) $((SIZE>>30)) GiB"
+[ "$FREE" -gt $(( COPY + COPY / 10 + 6*1024*1024*1024 )) ] || { echo "not enough free space: needs copy + 10% + 6 GiB reserve free; stop"; exit 2; }
 cleanup() { umount "$W/inner" 2>/dev/null; cryptsetup close $NAME 2>/dev/null; [ -n "$LOOP" ] && losetup -d "$LOOP" 2>/dev/null
             m5_chroot_teardown "$R"; echo "remove the prep tree with: bash $HERE/safe-rm.sh $W"; }
 trap cleanup EXIT
@@ -30,7 +36,7 @@ inroot /sbin/cryptsetup luksFormat --type luks2 --batch-mode --pbkdf argon2id --
 inroot /sbin/cryptsetup open "$LOOP" $NAME --key-file /mnt/pass || exit 1
 mkfs.ext4 -q -L m5enc3 "$R/dev/mapper/$NAME" && mount "$R/dev/mapper/$NAME" "$W/inner" || exit 1
 echo "copying / (this takes a while)"
-rsync -aHAXx --numeric-ids --info=stats1 --exclude=/var/lib/m5-enc*/ --exclude=/var/tmp/m5-*/ --exclude=/var/cache/pacman/pkg/ \
+rsync -aHAXx --numeric-ids --info=stats1 "${EXCARGS[@]}" --exclude=/var/lib/m5-enc*/ --exclude=/var/tmp/m5-*/ --exclude=/var/cache/pacman/pkg/ \
       --exclude=/proc/ --exclude=/sys/ --exclude=/dev/ --exclude=/run/ --exclude=/tmp/ / "$W/inner/" ; rc=$?
 [ $rc = 0 ] || [ $rc = 24 ] || { echo "rsync failed rc=$rc"; exit 1; }
 # the booted copy needs its own self-revert unit + script and a watchdog hand-over (init only writes them into the plain root)

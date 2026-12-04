@@ -1,0 +1,33 @@
+#version 460
+#extension GL_EXT_ray_query : require
+// CTS-like: N instances (x offset 2i) of 4 AABBs tiling the unit square; one ray per quadrant.
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) uniform accelerationStructureEXT tlas;
+struct Rec { uint inst, custom, prim, tbits, kind, geom, pad0, pad1; };
+layout(set = 0, binding = 1) buffer Out { Rec r[]; } outb;
+layout(push_constant) uniform P { uint k; } pc;
+const uint MAXC = 64u;
+void main() {
+   uint ray = gl_GlobalInvocationID.x;
+   if (ray >= pc.k * 4u) return;
+   uint inst = ray / 4u, q = ray % 4u;
+   float x = 2.0 * float(inst) + ((q == 1u || q == 3u) ? 0.75 : 0.25), y = (q == 1u || q == 2u) ? 0.75 : 0.25;
+   rayQueryEXT rq;
+   rayQueryInitializeEXT(rq, tlas, gl_RayFlagsNoneEXT, 0xFFu, vec3(x, y, -1.0), 0.0, vec3(0.0, 0.0, 1.0), 1000.0);
+   uint base = ray * (MAXC + 1u), n = 0u;
+   while (rayQueryProceedEXT(rq)) {
+      if (n < MAXC) {
+         Rec c;
+         c.inst = uint(rayQueryGetIntersectionInstanceIdEXT(rq, false));
+         c.custom = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false));
+         c.prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false));
+         c.tbits = 0u;
+         c.kind = rayQueryGetIntersectionTypeEXT(rq, false);
+         c.geom = uint(rayQueryGetIntersectionGeometryIndexEXT(rq, false));
+         c.pad0 = 0u; c.pad1 = 0u;
+         outb.r[base + 1u + n] = c;
+      }
+      n++;
+   }
+   outb.r[base].inst = n;
+}

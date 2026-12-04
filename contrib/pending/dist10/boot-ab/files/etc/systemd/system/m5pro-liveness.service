@@ -1,0 +1,16 @@
+[Unit]
+Description=m5pro liveness: reset a partial hang (kernel and PID 1 alive, userspace dead)
+After=local-fs.target
+ConditionPathExists=/proc/device-tree/chosen/m5pro,boot-slot
+[Service]
+Type=notify
+ExecStart=/usr/local/sbin/m5pro-liveness run
+# backstop when even the decision cannot run (process stuck in D state): no WATCHDOG=1 for 240 s -> reboot-force from PID 1
+WatchdogSec=240
+NotifyAccess=main
+FailureAction=reboot-force
+Restart=no
+Nice=-5
+OOMScoreAdjust=-900
+[Install]
+WantedBy=multi-user.target

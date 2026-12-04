@@ -51,7 +51,10 @@ EOF
   fi
   rm -f /usr/local/bin/m5pro-touchid /etc/polkit-1/rules.d/40-m5pro-admin-self.rules
   rm -f /etc/pacman.d/hooks/50-m5pro-touchid-guard.hook /usr/local/lib/m5pro/touchid-pacman-guard
-  grep -q 'm5pro-touchid-guard' /etc/pacman.conf && { backup /etc/pacman.conf; sed -i '/# m5pro-touchid-guard/d' /etc/pacman.conf; }
+  # The marker is a comment line above its IgnorePkg line (older installs had it at the end of the line,
+  # where pacman read it as package names): remove either form.
+  grep -q 'm5pro-touchid-guard' /etc/pacman.conf && { backup /etc/pacman.conf
+    sed -i -e '/^# m5pro-touchid-guard/{N;/\nIgnorePkg *= *libfprint-git *$/d}' -e '/^IgnorePkg.*# m5pro-touchid-guard/d' /etc/pacman.conf; }
   echo "   done. libfprint-git (aurora build) stays installed: Omarchy's setup no longer swaps it while"
   echo "   usbutils is installed, but nothing refuses a swap now."
   exit 0
@@ -90,12 +93,9 @@ install -Dm755 guard/touchid-pacman-guard /usr/local/lib/m5pro/touchid-pacman-gu
 install -Dm644 guard/50-m5pro-touchid-guard.hook /etc/pacman.d/hooks/50-m5pro-touchid-guard.hook
 if grep -q 'm5pro-touchid-guard' /etc/pacman.conf; then echo "   IgnorePkg line present"; else
   backup /etc/pacman.conf
-  if grep -q '^IgnorePkg' /etc/pacman.conf; then
-    sed -i '0,/^IgnorePkg/{/^IgnorePkg.*/a IgnorePkg   = libfprint-git # m5pro-touchid-guard (the Touch ID libfprint; see /etc/pacman.d/hooks/50-m5pro-touchid-guard.hook)
-}' /etc/pacman.conf
-  else
-    sed -i '/^\[options\]/a IgnorePkg   = libfprint-git # m5pro-touchid-guard (the Touch ID libfprint; see /etc/pacman.d/hooks/50-m5pro-touchid-guard.hook)' /etc/pacman.conf
-  fi
+  # pacman has no end-of-line comments (it reads "# words" as package names), so the marker is its own line.
+  sed -i '/^\[options\]/a # m5pro-touchid-guard (the Touch ID libfprint; see /etc/pacman.d/hooks/50-m5pro-touchid-guard.hook)\
+IgnorePkg   = libfprint-git' /etc/pacman.conf
   echo "   IgnorePkg = libfprint-git added"
 fi
 

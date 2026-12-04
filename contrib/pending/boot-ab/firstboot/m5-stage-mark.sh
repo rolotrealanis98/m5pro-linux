@@ -22,7 +22,13 @@ for d in /sys/bus/nvmem/devices/*; do
     case "$of" in *spmi@28a014000/pmic@e*) dev=$d/nvmem; break;; esac
 done
 [ -n "$dev" ] || { echo "m5-stage-mark: PMU nvmem (spmi@28a014000/pmic@e) not found"; exit 1; }
-put() { printf "\\$(printf '%03o' "$1")" | dd of="$dev" bs=1 seek=$((0xf801)) conv=notrunc status=none; }
+# Kernels with aurora main's a1f36ffe3b9f keep the PMIC's sysfs file read-only (0400): the
+# marks are diagnostics only (the fallback runs on the watchdog), so skip them there.
+put() {
+    if ! printf "\\$(printf '%03o' "$1")" | dd of="$dev" bs=1 seek=$((0xf801)) conv=notrunc status=none 2>/dev/null; then
+        echo "m5-stage-mark: $dev is read-only under this kernel, boot_stage not written"; exit 0
+    fi
+}
 case "${1:-dump}" in
 dump) dd if="$dev" bs=1 skip=$((0xf800)) count=16 status=none | od -An -tx1 | tr -s ' ' | sed 's/^/m5-stage-mark: f800:/' ;;
 root) put $((0x33)); echo "m5-stage-mark: boot_stage 0x33" ;;

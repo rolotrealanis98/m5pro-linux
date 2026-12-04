@@ -1,0 +1,13 @@
+#!/bin/sh
+# m5pro-update-dry-run - what the bar button's `omarchy update` would do to this Mac. Changes nothing (the only write is the
+# private sync-database copy m5pro-safe-update uses). Run as the desktop user; it asks for sudo once for the safe-update part.
+echo "== 1/3 m5pro-safe-update --dry-run (pins, holds, simulated transaction, hazards, migrations)"
+if [ -x /usr/local/sbin/m5pro-safe-update ]; then sudo /usr/local/sbin/m5pro-safe-update --dry-run --repo "$HOME/m5pro-linux"; else echo "  (m5pro-safe-update not installed)"; fi
+echo
+echo "== 2/3 held programs vs incoming libraries, orphans, customization baseline"
+/usr/local/sbin/m5pro-update-guard plan
+rc=$?
+echo
+echo "== 3/3 customization check against the last baseline (dry run, nothing re-applied)"
+/usr/local/sbin/m5pro-update-guard verify
+exit $rc

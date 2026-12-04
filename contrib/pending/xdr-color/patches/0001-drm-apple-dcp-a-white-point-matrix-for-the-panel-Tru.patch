@@ -1,0 +1,497 @@
+From b9e5176aa16c72590f985c32ccc7528822b67717 Mon Sep 17 00:00:00 2001
+From: rolotrealanis98 <122947376+rolotrealanis98@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 06:44:42 -0500
+Subject: [PATCH 1/2] drm/apple: dcp: a white point matrix for the panel (True
+ Tone)
+
+macOS sends the internal panel one location 9 colour matrix, the
+product of its Night Shift and True Tone matrices, followed by
+brightness correction 1.0. Linux already sends the DRM CTM there
+(set_matrix, A473 on firmware 27.3, then A478), so a compositor's night
+light reaches the DCP; but a second user, a True Tone daemon that reads
+the ambient light sensor's colour temperature, would have to fight the
+compositor over the one CTM.
+
+Give the panel's DCP device a white_point_matrix attribute: nine Q16.16
+coefficients, row-major, applied after the CTM. The matrix sent to the
+firmware is white point x CTM, composed in the firmware's two's
+complement Q31.32 where the CTM is converted (the present path and the
+matrix sent before the first swap after a power-on). An identity white
+point (the default, or "identity" written to the attribute) leaves the
+matrix unchanged bit for bit and skips the composition entirely, so
+nothing changes until user space sets one.
+
+A write is validated (each coefficient within +-4.0, each row's sum,
+the gain white gets in that channel, within 1/8 .. 1 1/16, so a bad
+write cannot black out a channel or push white far into clipping) and
+re-presents the current frame with color_mgmt_changed set, like a
+brightness change on the older firmware, so the matrix is sent even on
+a still desktop. With the CRTC off or without a mode, the enable's
+mode set sends it. The attribute sits with the XDR ones and shows only
+on a DCP with a panel.
+
+KUnit (apple-dcp-backlight): validation limits, identity bit-exact with
+negative CTM terms, diagonal gains multiply, order (white point after
+the CTM), negative terms, and out-of-range CTM terms clamped without
+overflow.
+---
+ drivers/gpu/drm/apple/dcp-colour.h         |  79 +++++++++++
+ drivers/gpu/drm/apple/dcp-internal.h       |   8 ++
+ drivers/gpu/drm/apple/dcp_backlight.c      | 123 +++++++++++++++++
+ drivers/gpu/drm/apple/dcp_backlight_test.c | 147 +++++++++++++++++++++
+ drivers/gpu/drm/apple/iomfb_template.c     |   3 +
+ 5 files changed, 360 insertions(+)
+ create mode 100644 drivers/gpu/drm/apple/dcp-colour.h
+
+diff --git a/drivers/gpu/drm/apple/dcp-colour.h b/drivers/gpu/drm/apple/dcp-colour.h
+new file mode 100644
+index 000000000000..15cc785b7897
+--- /dev/null
++++ b/drivers/gpu/drm/apple/dcp-colour.h
+@@ -0,0 +1,79 @@
++/* SPDX-License-Identifier: GPL-2.0-only OR MIT */
++
++#ifndef __APPLE_DCP_COLOUR_H__
++#define __APPLE_DCP_COLOUR_H__
++
++#include <linux/minmax.h>
++#include <linux/types.h>
++
++/*
++ * The panel's white point matrix (True Tone), Q16.16, row-major, applied to
++ * the output of the DRM CTM: the firmware's location 9 matrix is
++ * white point x CTM.  macOS sends one location 9 matrix too, the product of
++ * its Night Shift and True Tone matrices, followed by brightness correction;
++ * here the compositor keeps the CTM (Night Shift through hyprsunset) and a
++ * daemon that reads the ambient light sensor sets the white point, so
++ * neither has to know about the other.
++ *
++ * A coefficient is limited to +-4.0, and a row's sum (the gain the matrix
++ * gives white in that channel) to 1/8 .. 1 1/16, so a bad write cannot
++ * black the panel out or push white far into clipping.
++ */
++#define DCP_WP_ONE		(1 << 16)
++#define DCP_WP_COEFF_MAX	(4 << 16)
++#define DCP_WP_ROW_MIN		(DCP_WP_ONE / 8)
++#define DCP_WP_ROW_MAX		(DCP_WP_ONE + DCP_WP_ONE / 16)
++/* A CTM coefficient is taken up to +-256.0 (Q31.32) before the product. */
++#define DCP_WP_CTM_MAX		(256LL << 32)
++
++static inline bool dcp_wp_is_identity(const s32 wp[9])
++{
++	for (unsigned int i = 0; i < 9; i++)
++		if (wp[i] != (i % 4 == 0 ? DCP_WP_ONE : 0))
++			return false;
++	return true;
++}
++
++static inline bool dcp_wp_valid(const s32 wp[9])
++{
++	for (unsigned int row = 0; row < 3; row++) {
++		s64 sum = 0;
++
++		for (unsigned int col = 0; col < 3; col++) {
++			s32 c = wp[3 * row + col];
++
++			if (c < -DCP_WP_COEFF_MAX || c > DCP_WP_COEFF_MAX)
++				return false;
++			sum += c;
++		}
++		if (sum < DCP_WP_ROW_MIN || sum > DCP_WP_ROW_MAX)
++			return false;
++	}
++	return true;
++}
++
++/*
++ * @fw: the firmware's set_matrix coefficients, two's complement Q31.32 (see
++ * dcp_ctm_to_fw()), replaced by @wp x @fw.  An identity @wp leaves @fw as it
++ * is, bit for bit.  Each product term is below 2^58 and their sum below
++ * 2^60, so nothing overflows.
++ */
++static inline void dcp_wp_compose(u64 fw[9], const s32 wp[9])
++{
++	s64 in[9];
++
++	for (unsigned int i = 0; i < 9; i++)
++		in[i] = clamp_t(s64, (s64)fw[i], -DCP_WP_CTM_MAX, DCP_WP_CTM_MAX);
++	for (unsigned int row = 0; row < 3; row++) {
++		for (unsigned int col = 0; col < 3; col++) {
++			s64 sum = 0;
++
++			for (unsigned int k = 0; k < 3; k++)
++				sum += (s64)wp[3 * row + k] * in[3 * k + col];
++			/* Round to nearest; >> of a negative s64 is arithmetic. */
++			fw[3 * row + col] = (u64)((sum + DCP_WP_ONE / 2) >> 16);
++		}
++	}
++}
++
++#endif /* __APPLE_DCP_COLOUR_H__ */
+diff --git a/drivers/gpu/drm/apple/dcp-internal.h b/drivers/gpu/drm/apple/dcp-internal.h
+index c7fc40272f27..02ee130aa6be 100644
+--- a/drivers/gpu/drm/apple/dcp-internal.h
++++ b/drivers/gpu/drm/apple/dcp-internal.h
+@@ -843,6 +843,13 @@ struct apple_dcp {
+ 	struct mutex swapped_out_fbs_lock;
+ 
+ 	struct dcp_brightness brightness;
++	/*
++	 * The panel's white point matrix, Q16.16 (dcp-colour.h), composed with
++	 * the CTM before set_matrix.  Written under backlight.lock;
++	 * white_point_active (false: identity) is read without it first.
++	 */
++	s32 white_point[9];
++	bool white_point_active;
+ 	/* Workqueue for updating the initial brightness */
+ 	struct work_struct bl_register_wq;
+ 	struct mutex bl_register_mutex;
+@@ -1183,6 +1190,7 @@ void dcp_backlight_stop(struct apple_dcp *dcp);
+ void dcp_backlight_finish_fade(struct apple_dcp *dcp);
+ int dcp_backlight_register(struct apple_dcp *dcp);
+ int dcp_backlight_update(struct apple_dcp *dcp);
++void dcp_white_point_apply(struct apple_dcp *dcp, u64 fw[9]);
+ s32 dcp_ext_backlight_value(struct apple_dcp *dcp);
+ bool dcp_has_panel(struct apple_dcp *dcp);
+ extern int fw27_panel_boot_mode;
+diff --git a/drivers/gpu/drm/apple/dcp_backlight.c b/drivers/gpu/drm/apple/dcp_backlight.c
+index 8731e1f294d4..c5ed9aab9b35 100644
+--- a/drivers/gpu/drm/apple/dcp_backlight.c
++++ b/drivers/gpu/drm/apple/dcp_backlight.c
+@@ -20,6 +20,7 @@
+ #include "connector.h"
+ #include "dcp.h"
+ #include "dcp-internal.h"
++#include "dcp-colour.h"
+ #include "iomfb_v14_7.h"
+ 
+ #define MIN_BRIGHTNESS_PART1	2U
+@@ -470,10 +471,132 @@ static ssize_t sdr_max_nits_show(struct device *dev,
+ }
+ static DEVICE_ATTR_RO(sdr_max_nits);
+ 
++/* Compose the panel's white point with @fw, the CTM about to be sent. */
++void dcp_white_point_apply(struct apple_dcp *dcp, u64 fw[9])
++{
++	unsigned long flags;
++	s32 wp[9];
++
++	if (!READ_ONCE(dcp->white_point_active))
++		return;
++	spin_lock_irqsave(&dcp->backlight.lock, flags);
++	memcpy(wp, dcp->white_point, sizeof(wp));
++	spin_unlock_irqrestore(&dcp->backlight.lock, flags);
++	if (!dcp_wp_is_identity(wp))
++		dcp_wp_compose(fw, wp);
++}
++
++/* Re-present the current frame with the colour matrix sent again. */
++static int dcp_colour_commit(struct apple_dcp *dcp)
++{
++	struct drm_atomic_commit *commit;
++	struct drm_crtc_state *crtc_state;
++	struct drm_modeset_acquire_ctx ctx;
++	struct drm_crtc *crtc;
++	int ret;
++
++	if (!dcp->crtc || READ_ONCE(dcp->quiescing) || READ_ONCE(dcp->crashed))
++		return 0;
++	crtc = &dcp->crtc->base;
++	commit = drm_atomic_commit_alloc(crtc->dev);
++	if (!commit)
++		return -ENOMEM;
++
++	drm_modeset_acquire_init(&ctx, DRM_MODESET_ACQUIRE_INTERRUPTIBLE);
++	commit->acquire_ctx = &ctx;
++retry:
++	ret = drm_modeset_lock(&crtc->mutex, &ctx);
++	if (ret)
++		goto out;
++	crtc_state = drm_atomic_get_crtc_state(commit, crtc);
++	if (IS_ERR(crtc_state)) {
++		ret = PTR_ERR(crtc_state);
++		goto out;
++	}
++	/* Off or without a mode: the enable's mode set sends the matrix. */
++	if (!crtc_state->active || !READ_ONCE(dcp->mode_state.valid))
++		goto out;
++	ret = drm_atomic_add_affected_planes(commit, crtc);
++	if (ret)
++		goto out;
++	crtc_state->color_mgmt_changed = true;
++	ret = drm_atomic_commit(commit);
++out:
++	if (ret == -EDEADLK) {
++		drm_atomic_commit_clear(commit);
++		ret = drm_modeset_backoff(&ctx);
++		if (!ret)
++			goto retry;
++	}
++	drm_atomic_commit_put(commit);
++	drm_modeset_drop_locks(&ctx);
++	drm_modeset_acquire_fini(&ctx);
++	return ret;
++}
++
++/*
++ * The panel's white point (True Tone): nine Q16.16 coefficients, row-major,
++ * applied after the CTM (dcp-colour.h).  Write nine integers, or "identity".
++ */
++static ssize_t white_point_matrix_show(struct device *dev,
++				       struct device_attribute *attr, char *buf)
++{
++	struct apple_dcp *dcp = dev_get_drvdata(dev);
++	unsigned long flags;
++	s32 wp[9];
++
++	if (!dcp)
++		return -ENODEV;
++	spin_lock_irqsave(&dcp->backlight.lock, flags);
++	memcpy(wp, dcp->white_point, sizeof(wp));
++	if (!dcp->white_point_active)
++		for (unsigned int i = 0; i < 9; i++)
++			wp[i] = i % 4 == 0 ? DCP_WP_ONE : 0;
++	spin_unlock_irqrestore(&dcp->backlight.lock, flags);
++	return sysfs_emit(buf, "%d %d %d %d %d %d %d %d %d\n", wp[0], wp[1],
++			  wp[2], wp[3], wp[4], wp[5], wp[6], wp[7], wp[8]);
++}
++
++static ssize_t white_point_matrix_store(struct device *dev,
++					struct device_attribute *attr,
++					const char *buf, size_t count)
++{
++	struct apple_dcp *dcp = dev_get_drvdata(dev);
++	unsigned long flags;
++	bool active, changed;
++	s32 wp[9];
++	char end;
++	int ret;
++
++	if (!dcp)
++		return -ENODEV;
++	if (sysfs_streq(buf, "identity")) {
++		for (unsigned int i = 0; i < 9; i++)
++			wp[i] = i % 4 == 0 ? DCP_WP_ONE : 0;
++	} else if (sscanf(buf, "%d %d %d %d %d %d %d %d %d %c", &wp[0], &wp[1],
++			  &wp[2], &wp[3], &wp[4], &wp[5], &wp[6], &wp[7],
++			  &wp[8], &end) != 9 || !dcp_wp_valid(wp)) {
++		return -EINVAL;
++	}
++	active = !dcp_wp_is_identity(wp);
++
++	spin_lock_irqsave(&dcp->backlight.lock, flags);
++	changed = active != dcp->white_point_active ||
++		  (active && memcmp(wp, dcp->white_point, sizeof(wp)));
++	memcpy(dcp->white_point, wp, sizeof(wp));
++	WRITE_ONCE(dcp->white_point_active, active);
++	spin_unlock_irqrestore(&dcp->backlight.lock, flags);
++
++	ret = changed ? dcp_colour_commit(dcp) : 0;
++	return ret ?: count;
++}
++static DEVICE_ATTR_RW(white_point_matrix);
++
+ static struct attribute *dcp_backlight_xdr_attrs[] = {
+ 	&dev_attr_xdr_max_nits.attr,
+ 	&dev_attr_xdr_peak_nits.attr,
+ 	&dev_attr_sdr_max_nits.attr,
++	&dev_attr_white_point_matrix.attr,
+ 	NULL,
+ };
+ 
+diff --git a/drivers/gpu/drm/apple/dcp_backlight_test.c b/drivers/gpu/drm/apple/dcp_backlight_test.c
+index d30320ef44a5..02378f4d26b3 100644
+--- a/drivers/gpu/drm/apple/dcp_backlight_test.c
++++ b/drivers/gpu/drm/apple/dcp_backlight_test.c
+@@ -6,6 +6,7 @@
+ 
+ #include "dcp_backlight.h"
+ #include "dcp-edr.h"
++#include "dcp-colour.h"
+ 
+ static void backlight_millinits_takeover_test(struct kunit *test)
+ {
+@@ -966,6 +967,146 @@ static void edr_down_up_unchanged_test(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, dcp_edr_step(&down, 2667, 1000, 2000, 60, 60, 8333, 0), 2000U);
+ }
+ 
++
++#define WP_Q32_ONE	(1LL << 32)
++
++static void wp_identity(s32 wp[9])
++{
++	for (unsigned int i = 0; i < 9; i++)
++		wp[i] = i % 4 == 0 ? DCP_WP_ONE : 0;
++}
++
++static void white_point_valid_test(struct kunit *test)
++{
++	s32 wp[9];
++
++	wp_identity(wp);
++	KUNIT_EXPECT_TRUE(test, dcp_wp_is_identity(wp));
++	KUNIT_EXPECT_TRUE(test, dcp_wp_valid(wp));
++	/* A warm white point: blue down to 0.7, green 0.93. */
++	wp[4] = 60948;
++	wp[8] = 45875;
++	KUNIT_EXPECT_FALSE(test, dcp_wp_is_identity(wp));
++	KUNIT_EXPECT_TRUE(test, dcp_wp_valid(wp));
++	/* A row that would black a channel out. */
++	wp[8] = DCP_WP_ROW_MIN - 1;
++	KUNIT_EXPECT_FALSE(test, dcp_wp_valid(wp));
++	wp[8] = DCP_WP_ROW_MIN;
++	KUNIT_EXPECT_TRUE(test, dcp_wp_valid(wp));
++	/* White pushed above 1 1/16. */
++	wp[0] = DCP_WP_ROW_MAX + 1;
++	KUNIT_EXPECT_FALSE(test, dcp_wp_valid(wp));
++	wp[0] = DCP_WP_ROW_MAX;
++	KUNIT_EXPECT_TRUE(test, dcp_wp_valid(wp));
++	/* Off-diagonal terms within the coefficient limit, row sum kept. */
++	wp_identity(wp);
++	wp[0] = DCP_WP_ONE + 6554;
++	wp[1] = -6554;
++	KUNIT_EXPECT_TRUE(test, dcp_wp_valid(wp));
++	wp[0] = DCP_WP_COEFF_MAX + 1;
++	wp[1] = -DCP_WP_COEFF_MAX - 1 + DCP_WP_ONE;
++	KUNIT_EXPECT_FALSE(test, dcp_wp_valid(wp));
++}
++
++static void white_point_compose_identity_test(struct kunit *test)
++{
++	u64 fw[9], orig[9];
++	s32 wp[9];
++
++	/* Any CTM, negative coefficients included, comes through unchanged. */
++	for (unsigned int i = 0; i < 9; i++)
++		orig[i] = fw[i] = (u64)((s64)(i % 4 == 0 ? WP_Q32_ONE : 0) -
++					(s64)i * 0x12345678LL + 3);
++	wp_identity(wp);
++	dcp_wp_compose(fw, wp);
++	for (unsigned int i = 0; i < 9; i++)
++		KUNIT_EXPECT_EQ(test, fw[i], orig[i]);
++}
++
++static void white_point_compose_diagonal_test(struct kunit *test)
++{
++	u64 fw[9] = {
++		WP_Q32_ONE, 0, 0,
++		0, (u64)(WP_Q32_ONE * 3 / 4), 0,
++		0, 0, (u64)(WP_Q32_ONE / 2),
++	};
++	s32 wp[9];
++
++	/* Night Shift (CTM) x True Tone (white point): the gains multiply. */
++	wp_identity(wp);
++	wp[0] = DCP_WP_ONE;
++	wp[4] = DCP_WP_ONE / 2;
++	wp[8] = DCP_WP_ONE * 3 / 4;
++	dcp_wp_compose(fw, wp);
++	KUNIT_EXPECT_EQ(test, fw[0], (u64)WP_Q32_ONE);
++	KUNIT_EXPECT_EQ(test, fw[4], (u64)(WP_Q32_ONE * 3 / 8));
++	KUNIT_EXPECT_EQ(test, fw[8], (u64)(WP_Q32_ONE * 3 / 8));
++	for (unsigned int i = 0; i < 9; i++)
++		if (i % 4)
++			KUNIT_EXPECT_EQ(test, fw[i], 0ULL);
++}
++
++static void white_point_compose_order_test(struct kunit *test)
++{
++	/* CTM: swap red and green. */
++	u64 fw[9] = {
++		0, WP_Q32_ONE, 0,
++		WP_Q32_ONE, 0, 0,
++		0, 0, WP_Q32_ONE,
++	};
++	s32 wp[9];
++
++	/*
++	 * White point after the CTM: its row r scales output channel r, so
++	 * out = wp x ctm, not ctm x wp.
++	 */
++	wp_identity(wp);
++	wp[0] = DCP_WP_ONE / 2;
++	dcp_wp_compose(fw, wp);
++	KUNIT_EXPECT_EQ(test, fw[0], 0ULL);
++	KUNIT_EXPECT_EQ(test, fw[1], (u64)(WP_Q32_ONE / 2));
++	KUNIT_EXPECT_EQ(test, fw[3], (u64)WP_Q32_ONE);
++	KUNIT_EXPECT_EQ(test, fw[4], 0ULL);
++}
++
++static void white_point_compose_negative_test(struct kunit *test)
++{
++	/* A saturation CTM with negative terms, in two's complement. */
++	u64 fw[9] = {
++		(u64)(WP_Q32_ONE + WP_Q32_ONE / 4), (u64)(-WP_Q32_ONE / 8),
++		(u64)(-WP_Q32_ONE / 8),
++		(u64)(-WP_Q32_ONE / 8), (u64)(WP_Q32_ONE + WP_Q32_ONE / 4),
++		(u64)(-WP_Q32_ONE / 8),
++		(u64)(-WP_Q32_ONE / 8), (u64)(-WP_Q32_ONE / 8),
++		(u64)(WP_Q32_ONE + WP_Q32_ONE / 4),
++	};
++	s32 wp[9];
++
++	wp_identity(wp);
++	wp[8] = DCP_WP_ONE / 2;
++	dcp_wp_compose(fw, wp);
++	KUNIT_EXPECT_EQ(test, (s64)fw[0], WP_Q32_ONE + WP_Q32_ONE / 4);
++	KUNIT_EXPECT_EQ(test, (s64)fw[6], -WP_Q32_ONE / 16);
++	KUNIT_EXPECT_EQ(test, (s64)fw[7], -WP_Q32_ONE / 16);
++	KUNIT_EXPECT_EQ(test, (s64)fw[8], (WP_Q32_ONE + WP_Q32_ONE / 4) / 2);
++}
++
++static void white_point_compose_limits_test(struct kunit *test)
++{
++	u64 fw[9];
++	s32 wp[9];
++
++	/* Out-of-range CTM terms are taken at +-256.0 and do not overflow. */
++	for (unsigned int i = 0; i < 9; i++)
++		fw[i] = (i & 1) ? (u64)S64_MIN : (u64)S64_MAX;
++	for (unsigned int i = 0; i < 9; i++)
++		wp[i] = (i & 1) ? -DCP_WP_COEFF_MAX : DCP_WP_COEFF_MAX;
++	dcp_wp_compose(fw, wp);
++	/* Row 0: 4 x 256 + 4 x 256 + 4 x 256 = 3072 for column 0. */
++	KUNIT_EXPECT_EQ(test, (s64)fw[0], 3072LL << 32);
++	KUNIT_EXPECT_EQ(test, (s64)fw[1], -(3072LL << 32));
++}
++
+ static struct kunit_case backlight_cases[] = {
+ 	KUNIT_CASE(backlight_reports_keep_target_test),
+ 	KUNIT_CASE(backlight_millinits_takeover_test),
+@@ -999,6 +1140,12 @@ static struct kunit_case backlight_cases[] = {
+ 	KUNIT_CASE(edr_down_curve_test),
+ 	KUNIT_CASE(edr_down_reversal_test),
+ 	KUNIT_CASE(edr_down_up_unchanged_test),
++	KUNIT_CASE(white_point_valid_test),
++	KUNIT_CASE(white_point_compose_identity_test),
++	KUNIT_CASE(white_point_compose_diagonal_test),
++	KUNIT_CASE(white_point_compose_order_test),
++	KUNIT_CASE(white_point_compose_negative_test),
++	KUNIT_CASE(white_point_compose_limits_test),
+ 	{}
+ };
+ 
+diff --git a/drivers/gpu/drm/apple/iomfb_template.c b/drivers/gpu/drm/apple/iomfb_template.c
+index c4fc93ad6046..dccc6f41f95b 100644
+--- a/drivers/gpu/drm/apple/iomfb_template.c
++++ b/drivers/gpu/drm/apple/iomfb_template.c
+@@ -3657,6 +3657,7 @@ void iomfb_present_matrix_h17p(struct apple_dcp *dcp)
+ 	};
+ 
+ 	dcp_ctm_to_fw(mat.matrix, NULL);
++	dcp_white_point_apply(dcp, mat.matrix);
+ 	iomfb_set_matrix(dcp, false, &mat, dcp_set_matrix_done, NULL);
+ }
+ #endif
+@@ -4496,6 +4497,8 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
+ 
+ 		dcp_ctm_to_fw(mat.matrix, crtc_state->ctm ?
+ 			      crtc_state->ctm->data : NULL);
++		/* True Tone on the panel: its white point after the CTM. */
++		dcp_white_point_apply(dcp, mat.matrix);
+ 
+ #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+ 		if (dcp_peer_color_v27(dcp, &mat)) {
+-- 
+2.56.0
+

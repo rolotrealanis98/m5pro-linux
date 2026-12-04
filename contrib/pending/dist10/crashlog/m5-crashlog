@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""m5-crashlog (MacBook side): crash evidence that needs no desk adapter.
+
+  autopsy [--write]   at boot: what ended the previous boot? Reads the stage-1 slot and PMU scratchpad (chosen/m5pro,*), the previous
+                      boot's journal and any pstore, prints a verdict + evidence; --write keeps it in /var/lib/m5-crashlog/ and queues it
+                      for the receiver. Read-only otherwise.
+  ship                daemon: connect to the receiver over any route (Wi-Fi LAN or Tailscale), send the queued autopsies, then stream the
+                      kernel ring buffer (/dev/kmsg, from the start of this boot), warnings from the journal and a 10 s heartbeat.
+                      Reconnects forever; nothing blocks boot.
+  status              the last autopsy, the spool and the receiver settings.
+Config /etc/m5-crashlog.conf: RECEIVERS="host:port host:port" (first that connects wins; Tailscale name or LAN address), nothing else needed.
+Stdlib only. Env for tests: M5CL_ROOT (prefix for /proc /sys /var), M5CL_JOURNALCTL (stand-in).
+"""
+import glob, json, os, re, socket, subprocess, sys, threading, time
+
+ROOT = os.environ.get("M5CL_ROOT", "")
+JOURNALCTL = os.environ.get("M5CL_JOURNALCTL", "journalctl")
+STATE = ROOT + "/var/lib/m5-crashlog"
+CONF = ROOT + "/etc/m5-crashlog.conf"
+STAGES = {0x30: "the kernel or the initramfs (before the root's first unit)", 0x31: "the initramfs",
+          0x32: "the hand-over to the real root (initramfs done, root not yet running its units)",
+          0x33: "userspace, after the root mounted (before the network came up)", 0x34: "userspace, after the network came up",
+          0x35: "a userspace hang that the liveness watchdog ended deliberately", 0x00: "its own orderly restart"}
+
+
+def rd(path, default=""):
+    try:
+        with open(ROOT + path, "rb") as f:
+            return f.read().replace(b"\0", b"").decode("utf-8", "replace").strip()
+    except OSError:
+        return default
+
+
+def sh(cmd, timeout=30):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout)
+        return p.stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def pmu_bytes():
+    h = rd("/proc/device-tree/chosen/m5pro,pmu-scrpad")
+    try:
+        b = bytes.fromhex(h)
+        return b[0], b[1], b[2]
+    except (ValueError, IndexError):
+        return None
+
+
+def autopsy():
+    """-> dict with verdict, evidence"""
+    slot = rd("/proc/device-tree/chosen/m5pro,boot-slot") or "unknown"
+    pmu = pmu_bytes()
+    ev, notes = [], []
+    failed_counted = slot.endswith("after-failure") or (pmu is not None and pmu[1] != 0)
+    prev_end = sh([JOURNALCTL, "-b", "-1", "--no-pager", "-n", "40", "-o", "short-iso"])
+    lines = [l for l in prev_end.splitlines() if l.strip() and not l.startswith("--")]
+    have_prev = bool(lines)
+    clean = any("Journal stopped" in l or "systemd-shutdown" in l and "Syncing" in l for l in lines)
+    panic = [l for l in lines if re.search(r"Kernel panic|Oops:|BUG:|Unable to handle|kernel BUG|SError|Call trace", l, re.I)]
+    pst = sorted(os.path.basename(p) for p in glob.glob(ROOT + "/sys/fs/pstore/*"))
+    last_ts = lines[-1].split(" ", 1)[0] if lines else None
+    if pst:
+        ev.append("pstore has records: " + ", ".join(pst[:6]))
+    if panic:
+        ev += ["journal: " + l[:200] for l in panic[-4:]]
+    if not have_prev:
+        verdict, why = "UNKNOWN", "no journal of the previous boot (first boot, volatile journal, or the boot died before the journal flushed to disk)"
+    elif failed_counted:
+        stage = pmu[2] if pmu else None
+        where = STAGES.get(stage, "an unknown stage (0x%02x)" % stage) if stage is not None else "an unknown stage"
+        if clean and stage == 0:
+            verdict, why = "COUNTED-RESTART", "the previous session's restart did not finish cleanly and iBoot counted it (SSD still busy after a write burst, see boot-ab/firstboot/REPORT.md)"
+        elif panic:
+            verdict, why = "PANIC", "the previous boot panicked; the stage-1 watchdog or PANIC_TIMEOUT reset it; died in %s" % where
+        else:
+            verdict, why = "FROZE", "the previous boot ended without a clean shutdown (no 'Journal stopped') and iBoot counted a failed boot; it died in %s. The journal's last line is the last thing that was written, up to ~30 s before the freeze unless the sync drop-in is installed" % where
+    elif clean:
+        verdict, why = "CLEAN", "the previous boot shut down in an orderly way"
+        if pmu and pmu[2] not in (0,):
+            notes.append("PMU error stage 0x%02x is stale (it only changes on an abrupt reset); the clean shutdown wins" % pmu[2])
+    else:
+        verdict, why = "ABRUPT-END", "the previous boot's journal stops without 'Journal stopped' but iBoot did not count a failed boot (power button hold or battery pull, or a reset the PMU did not count)"
+    up = rd("/proc/uptime").split(" ")[0]
+    liveness = None
+    try:
+        with open(STATE + "/liveness-last.json") as f:
+            liveness = json.load(f)
+    except (OSError, ValueError):
+        pass
+    if liveness and liveness.get("boot_id") and liveness["boot_id"] != rd("/proc/sys/kernel/random/boot_id"):
+        ev.append("the liveness watchdog acted in the previous boot: %s (check %s, %s s)" % (liveness.get("action"), liveness.get("check"), liveness.get("seconds")))
+        if verdict in ("FROZE", "ABRUPT-END", "UNKNOWN", "PANIC"):
+            verdict, why = "LIVENESS-RESET", "the userspace liveness watchdog (m5pro-liveness) reset the machine on purpose after %s s of '%s' failing" % (liveness.get("seconds"), liveness.get("check"))
+    return {"verdict": verdict, "why": why, "slot": slot, "pmu_scrpad": rd("/proc/device-tree/chosen/m5pro,pmu-scrpad"),
+            "kernel": rd("/proc/sys/kernel/osrelease"), "boot_id": rd("/proc/sys/kernel/random/boot_id"), "uptime_s": up,
+            "prev_last_line_time": last_ts, "prev_tail": [l[:220] for l in lines[-12:]], "evidence": ev, "notes": notes,
+            "time": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+
+
+def render(a):
+    o = ["m5-crashlog autopsy %s   boot %s   kernel %s" % (a["time"], a["boot_id"][:8], a["kernel"]),
+         "VERDICT %s: %s" % (a["verdict"], a["why"]),
+         "slot %s   pmu %s   previous boot's last journal time %s" % (a["slot"], a["pmu_scrpad"] or "-", a["prev_last_line_time"] or "-")]
+    o += ["  note: " + n for n in a["notes"]] + ["  evidence: " + e for e in a["evidence"]]
+    if a["verdict"] not in ("CLEAN",):
+        o.append("last lines of the previous boot:")
+        o += ["  " + l for l in a["prev_tail"]]
+    return "\n".join(o) + "\n"
+
+
+def cmd_autopsy(write):
+    a = autopsy()
+    txt = render(a)
+    print(txt, end="")
+    if write:
+        os.makedirs(STATE + "/spool", exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        with open(STATE + "/last-autopsy.txt", "w") as f:
+            f.write(txt)
+        with open(STATE + "/last-autopsy.json", "w") as f:
+            json.dump(a, f, indent=1)
+        if a["verdict"] != "CLEAN":
+            with open("%s/spool/%s-%s.json" % (STATE, stamp, a["boot_id"][:8]), "w") as f:
+                json.dump(a, f)
+        sh(["logger", "-t", "m5-crashlog", "-p", "user.notice", "previous boot: %s" % a["verdict"]])
+        keep = sorted(glob.glob(STATE + "/spool/*.json"))[:-20]
+        for k in keep:
+            os.remove(k)
+    return 0
+
+
+# ------------------------------------------------------------------------------------------------ ship
+def receivers():
+    for l in open(CONF).read().splitlines() if os.path.exists(CONF) else []:
+        m = re.match(r'\s*RECEIVERS\s*=\s*"?([^"#]*)"?', l)
+        if m:
+            out = []
+            for w in m.group(1).split():
+                h, _, p = w.rpartition(":")
+                if h and p.isdigit():
+                    out.append((h, int(p)))
+            return out
+    return []
+
+
+def connect(rcv, timeout=8):
+    for h, p in rcv:
+        try:
+            s = socket.create_connection((h, p), timeout=timeout)
+            s.settimeout(None)
+            return s
+        except OSError:
+            continue
+    return None
+
+
+def kmsg_lines(stop):
+    """kernel ring buffer from the start, then follow"""
+    try:
+        fd = os.open(ROOT + "/dev/kmsg", os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return
+    while not stop.is_set():
+        try:
+            rec = os.read(fd, 8192)
+        except BlockingIOError:
+            time.sleep(0.2)
+            continue
+        except OSError:
+            time.sleep(0.5)
+            continue
+        if not rec:
+            time.sleep(0.3)
+            continue
+        for line in rec.split(b"\n"):
+            if not line or line[:1] == b" ":      # blank, or a continuation / key=value line of the record
+                continue
+            head, _, body = line.partition(b";")
+            f = head.split(b",")
+            yield (f[1].decode() if len(f) > 1 else "?"), body.decode("utf-8", "replace")
+
+
+def heartbeat():
+    d = 0
+    for p in glob.glob(ROOT + "/proc/[0-9]*/stat"):
+        try:
+            with open(p) as f:
+                s = f.read()
+            if s[s.rindex(")") + 2] == "D":
+                d += 1
+        except (OSError, ValueError):
+            pass
+    return {"up": rd("/proc/uptime").split(" ")[0], "load": rd("/proc/loadavg").split(" ")[:3], "dstate": d,
+            "slot": rd("/proc/device-tree/chosen/m5pro,boot-slot")}
+
+
+def send(sock, obj):
+    sock.sendall((json.dumps(obj, separators=(",", ":")) + "\n").encode())
+
+
+def cmd_ship(once=False):
+    stop = threading.Event()
+    boot = rd("/proc/sys/kernel/random/boot_id")
+    q = []
+    lock = threading.Lock()
+
+    def reader():
+        for seq, msg in kmsg_lines(stop):
+            with lock:
+                q.append({"k": "kmsg", "s": seq, "m": msg})
+                del q[:-5000]
+    threading.Thread(target=reader, daemon=True).start()
+    sent_upto = -1
+    delay = 2
+    while True:
+        rcv = receivers()
+        s = connect(rcv) if rcv else None
+        if not s:
+            if once:
+                return 1
+            time.sleep(min(delay, 60)); delay = min(delay * 2, 60)
+            continue
+        delay = 2
+        try:
+            send(s, {"k": "hello", "boot": boot, "kernel": rd("/proc/sys/kernel/osrelease"), "slot": rd("/proc/device-tree/chosen/m5pro,boot-slot")})
+            for p in sorted(glob.glob(STATE + "/spool/*.json")):
+                send(s, {"k": "report", "name": os.path.basename(p), "body": json.load(open(p))})
+                s.settimeout(10)
+                ack = s.recv(64)
+                s.settimeout(None)
+                if ack.startswith(b"ACK"):
+                    os.remove(p)
+            last_hb = 0
+            while True:
+                with lock:
+                    batch = [r for r in q if int(r["s"] or 0) > sent_upto]
+                for r in batch:
+                    send(s, r)
+                    sent_upto = max(sent_upto, int(r["s"] or 0))
+                if time.time() - last_hb >= 10:
+                    send(s, dict(heartbeat(), k="hb")); last_hb = time.time()
+                if once and not batch:
+                    return 0
+                time.sleep(0.5)
+        except (OSError, ValueError):
+            try:
+                s.close()
+            except OSError:
+                pass
+            if once:
+                return 1
+
+
+def cmd_status():
+    print(rd("/var/lib/m5-crashlog/last-autopsy.txt", "no autopsy yet"))
+    print("spool:", len(glob.glob(STATE + "/spool/*.json")), "unsent report(s)")
+    print("receivers:", receivers() or "none configured (%s)" % CONF)
+    return 0
+
+
+def main(a):
+    if not a or a[0] in ("-h", "--help"):
+        print(__doc__); return 0
+    if a[0] == "autopsy":
+        return cmd_autopsy("--write" in a)
+    if a[0] == "ship":
+        return cmd_ship("--once" in a)
+    if a[0] == "status":
+        return cmd_status()
+    print("unknown command", a[0], file=sys.stderr); return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

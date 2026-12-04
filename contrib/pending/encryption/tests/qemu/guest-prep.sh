@@ -45,7 +45,7 @@ if [ "$MODE" = prep ]; then
     PASSWORD=$PASS /sbin/aurora-sep-cryptenroll /tmp/r/rootfile.img || echo "PREP-FAIL rootfile enrol"
     $BB umount /tmp/r; $BB sync
     # qesp: a FAT "ESP" with m5sep/ key store copies (T10: init must prefer them over the embedded ones)
-    if [ -b /dev/qesp ]; then $BB mkfs.vfat /dev/qesp >/dev/null 2>&1; $BB mkdir -p /tmp/e; $BB mount -t vfat /dev/qesp /tmp/e && $BB mkdir -p /tmp/e/m5sep \
+    if [ -b /dev/qesp ]; then /sbin/mkfs.fat /dev/qesp || echo PREP-FAIL mkfs.fat; $BB mkdir -p /tmp/e; $BB mount -t vfat /dev/qesp /tmp/e || echo "PREP-FAIL esp mount: $($BB dmesg | $BB tail -3)"; $BB mount | $BB grep -q /tmp/e && $BB mkdir -p /tmp/e/m5sep \
         && echo esp-keybag > /tmp/e/m5sep/aurora-sep-keybag.bin && echo esp-refkey > /tmp/e/m5sep/aurora-sep-refkey.bin; $BB umount /tmp/e; fi
     echo "PREP-DONE"; $BB poweroff -f
 fi

@@ -1,0 +1,4 @@
+# m5pro-update-guard: after the update's migrations, check every user-level customization against the baseline taken
+# before the update and re-apply what Omarchy overwrote. The report prints in the update window and is kept in
+# ~/.local/state/m5pro-custom/last-report.txt.
+/usr/local/sbin/m5pro-update-guard verify --apply || echo "m5pro: customization check failed to run; run: m5pro-update-guard plan"

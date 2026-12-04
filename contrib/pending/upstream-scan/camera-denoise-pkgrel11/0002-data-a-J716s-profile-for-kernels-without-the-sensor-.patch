@@ -1,0 +1,38 @@
+From 618f4abd4ead57925cad389c1ad1ec2a86a8ff6f Mon Sep 17 00:00:00 2001
+From: rolotrealanis98 <122947376+rolotrealanis98@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 06:44:11 -0500
+Subject: [PATCH 2/2] data: a J716s profile for kernels without the sensor
+ attribute
+
+---
+ data/boards.conf | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/data/boards.conf b/data/boards.conf
+index 29dd85f..6d511c8 100644
+--- a/data/boards.conf
++++ b/data/boards.conf
+@@ -56,3 +56,20 @@ framing-supported = true
+ framing-zoom-min = 1.0
+ framing-zoom-max = 6.0
+ framing-zoom-default = 1.5
++
++# MacBook Pro 16" (M5 Pro, T6050, J716s): the same IMX958 front camera as the
++# [sensor:imx958-uw] profile above. Local fallback for kernels that do not report the sensor
++# (before linux#2216) and for the time before the camera is first detected; drop it with
++# the J616s one once every kernel reports it. The thresholds are the J616s ones, not
++# measured against macOS on the J716s.
++[apple,j716s]
++enter-gain = 3584
++exit-gain = 2816
++enter-noise = 7
++exit-noise = 5
++fps-threshold = 30
++ramp-down-frames = 30
++framing-supported = true
++framing-zoom-min = 1.0
++framing-zoom-max = 6.0
++framing-zoom-default = 1.5
+-- 
+2.56.0
+

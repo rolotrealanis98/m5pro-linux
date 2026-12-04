@@ -33,7 +33,7 @@ formats anything: the live root stays plain ext4 until the owner approves DRAFT-
 
 ## Unlock order (`initramfs/m5-crypt.sh`, all bounded)
 1. Device is LUKS (`cryptsetup isLuks`, read-only) and `m5.crypt` is not `off`; otherwise v3 behaviour exactly.
-2. If the header has an `aurora-sep` token: `insmod apple-sep.ko keystore_only=1 xart_writes=0 provision_keybag=0 xart_guard=1`
+2. If the header has an `aurora-sep` token: `insmod apple-sep.ko keystore_only=1 xart_guard=1` (keystore_only=1 is what keeps the store read-only in the initrd; the `xart_writes` and `provision_keybag` parameters are gone from kernels with aurora-silicon/linux#2591)
    (+ `apple_sep.*` words from the cmdline, the OS-identity pin), key store copies in `/var/lib/aurora-sep-*.bin`;
    then `cryptsetup open --token-only --token-type aurora-sep` (plugin waits up to `m5.crypt_sep_wait`, default 45 s).
    The module is only loaded when a token exists, so a passphrase-only LUKS never changes SEP behaviour.

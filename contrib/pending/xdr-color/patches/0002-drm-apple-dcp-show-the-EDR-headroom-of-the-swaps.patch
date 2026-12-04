@@ -1,0 +1,65 @@
+From 2aecaf04efb8e6ec5bd6fb65fd694ffb6ba2623c Mon Sep 17 00:00:00 2001
+From: rolotrealanis98 <122947376+rolotrealanis98@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 06:44:42 -0500
+Subject: [PATCH 2/2] drm/apple: dcp: show the EDR headroom of the swaps
+
+The firmware 27 panel's EDR headroom ramps up at a constant rate and
+down over a fixed 2.0 s, as macOS does, but nothing showed the ramp
+from outside: there is no trace point and the firmware does not log
+it, so the down ramp could only be checked by eye.
+
+Add a read-only edr_headroom attribute next to the XDR ones:
+"<headroom> <down-ramp target> <edr> <ramping down>", the headroom x1000
+(1000 = SDR white), the down ramp's target or 0, whether the swaps show
+PQ content as EDR, and whether a down ramp runs. Sampled from user
+space while an HDR video leaves full screen, it shows the 2.0 s curve.
+The values are read without the swap path's locks; a read during a
+swap may mix two swaps' values.
+---
+ drivers/gpu/drm/apple/dcp_backlight.c | 23 +++++++++++++++++++++++
+ 1 file changed, 23 insertions(+)
+
+diff --git a/drivers/gpu/drm/apple/dcp_backlight.c b/drivers/gpu/drm/apple/dcp_backlight.c
+index c5ed9aab9b35..c472e005c6a1 100644
+--- a/drivers/gpu/drm/apple/dcp_backlight.c
++++ b/drivers/gpu/drm/apple/dcp_backlight.c
+@@ -471,6 +471,28 @@ static ssize_t sdr_max_nits_show(struct device *dev,
+ }
+ static DEVICE_ATTR_RO(sdr_max_nits);
+ 
++/*
++ * The EDR state of the swaps, for watching a ramp from user space:
++ * "<headroom> <down-ramp target> <edr> <ramping down>", headroom x1000
++ * (1000 = SDR white), the target 0 when no down ramp runs.  Read without the
++ * swap path's locks, so a read during a swap may mix two swaps' values.
++ */
++static ssize_t edr_headroom_show(struct device *dev,
++				 struct device_attribute *attr, char *buf)
++{
++	struct apple_dcp *dcp = dev_get_drvdata(dev);
++	bool down;
++
++	if (!dcp)
++		return -ENODEV;
++	down = READ_ONCE(dcp->edr_down.active);
++	return sysfs_emit(buf, "%u %u %d %d\n",
++			  READ_ONCE(dcp->edr_hm) ?: DCP_EDR_UNITY,
++			  down ? READ_ONCE(dcp->edr_down.to) : 0,
++			  READ_ONCE(dcp->output_edr), down);
++}
++static DEVICE_ATTR_RO(edr_headroom);
++
+ /* Compose the panel's white point with @fw, the CTM about to be sent. */
+ void dcp_white_point_apply(struct apple_dcp *dcp, u64 fw[9])
+ {
+@@ -596,6 +618,7 @@ static struct attribute *dcp_backlight_xdr_attrs[] = {
+ 	&dev_attr_xdr_max_nits.attr,
+ 	&dev_attr_xdr_peak_nits.attr,
+ 	&dev_attr_sdr_max_nits.attr,
++	&dev_attr_edr_headroom.attr,
+ 	&dev_attr_white_point_matrix.attr,
+ 	NULL,
+ };
+-- 
+2.56.0
+

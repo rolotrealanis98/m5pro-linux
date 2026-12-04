@@ -1,0 +1,705 @@
+diff --git a/src/asahi/clc/asahi_clc.c b/src/asahi/clc/asahi_clc.c
+index 12f53040169..2fcdc035948 100644
+--- a/src/asahi/clc/asahi_clc.c
++++ b/src/asahi/clc/asahi_clc.c
+@@ -364,6 +364,10 @@ target_supports_program(const char *target, const nir_function *func)
+            * operations). Native AS images exist only on G17S. */
+           (!strcmp(target, "g17g") &&
+            !strncmp(func->name, "libagx_agx3_as_", strlen("libagx_agx3_as_"))) ||
++          /* The same operations on M5 structures in the common BVH layout,
++           * which the shader traversal reads (copy.cl). */
++          (!strcmp(target, "g17g") &&
++           !strncmp(func->name, "libagx_hk_bvh_", strlen("libagx_hk_bvh_"))) ||
+           !strcmp(func->name, "libagx_fill_uint4") ||
+           !strcmp(func->name, "libagx_gen1_as_property") ||
+           !strcmp(func->name, "libagx_gen1_as_copy") ||
+diff --git a/src/asahi/libagx/copy.cl b/src/asahi/libagx/copy.cl
+index 87432803f73..c89eb0e17b6 100644
+--- a/src/asahi/libagx/copy.cl
++++ b/src/asahi/libagx/copy.cl
+@@ -580,3 +580,108 @@ libagx_agx3_as_property(global uint64_t *image, global uint64_t *report,
+    else
+       *report = bytes + AGX3_AS_SLACK;
+ }
++
++/*
++ * Acceleration structures in the common BVH layout (hk_bvh.h), which the
++ * shader traversal reads. Its header keeps the compacted size, the
++ * serialization size, the instance count and the leaf offset in 32-bit words
++ * 6..9. A top level structure's leaves are 120-byte instance nodes that begin
++ * with the address of the structure they reference. The serialized form is
++ * the Vulkan header, one 64-bit handle per instance, then the structure.
++ */
++#define HK_BVH_COMPACTED_SIZE      6
++#define HK_BVH_SERIALIZATION_SIZE  7
++#define HK_BVH_INSTANCE_COUNT      8
++#define HK_BVH_LEAF_OFFSET         9
++#define HK_BVH_INSTANCE_NODE_BYTES 120
++#define HK_BVH_SERIAL_HEADER_WORDS 14
++
++/* Copy 16 bytes per invocation. With handles, each instance node's reference
++ * is taken from the handle list instead of the source. */
++static void
++hk_bvh_copy_words(global uint32_t *dst, global const uint32_t *src,
++                  uint32_t chunk, uint32_t bytes,
++                  global const uint64_t *handles, uint32_t leaf_offset,
++                  uint32_t instances)
++{
++   for (uint64_t w = (uint64_t)chunk * 4; w < (uint64_t)chunk * 4 + 4; ++w) {
++      uint64_t b = w * 4;
++      if (b >= bytes)
++         return;
++      uint32_t value = src[w];
++      if (handles && b >= leaf_offset) {
++         uint64_t node = (b - leaf_offset) / HK_BVH_INSTANCE_NODE_BYTES;
++         uint32_t within = (b - leaf_offset) % HK_BVH_INSTANCE_NODE_BYTES;
++         if (node < instances && within < 8)
++            value = (uint32_t)(handles[node] >> (within * 8));
++      }
++      dst[w] = value;
++   }
++}
++
++KERNEL(32)
++libagx_hk_bvh_copy(global uint32_t *dst, global uint32_t *src)
++{
++   hk_bvh_copy_words(dst, src, cl_global_id.x, src[HK_BVH_COMPACTED_SIZE],
++                     NULL, 0, 0);
++}
++
++KERNEL(32)
++libagx_hk_bvh_serialize(global uint32_t *dst, global uint32_t *src,
++                        uint32_t driver0, uint32_t driver1, uint32_t driver2,
++                        uint32_t driver3, uint32_t compat0, uint32_t compat1,
++                        uint32_t compat2, uint32_t compat3)
++{
++   uint32_t i = cl_global_id.x;
++   uint32_t bytes = src[HK_BVH_COMPACTED_SIZE];
++   uint32_t instances = src[HK_BVH_INSTANCE_COUNT];
++   global uint64_t *header = (global uint64_t *)dst;
++
++   if (i == 0) {
++      dst[0] = driver0;
++      dst[1] = driver1;
++      dst[2] = driver2;
++      dst[3] = driver3;
++      dst[4] = compat0;
++      dst[5] = compat1;
++      dst[6] = compat2;
++      dst[7] = compat3;
++      header[4] = src[HK_BVH_SERIALIZATION_SIZE];
++      header[5] = bytes;
++      header[6] = instances;
++   }
++
++   if (i < instances) {
++      global uint64_t *node =
++         (global uint64_t *)((global uint8_t *)src + src[HK_BVH_LEAF_OFFSET] +
++                             i * HK_BVH_INSTANCE_NODE_BYTES);
++      header[7 + i] = node[0];
++   }
++
++   hk_bvh_copy_words(dst + HK_BVH_SERIAL_HEADER_WORDS + instances * 2, src, i,
++                     bytes, NULL, 0, 0);
++}
++
++KERNEL(32)
++libagx_hk_bvh_deserialize(global uint32_t *dst, global uint32_t *src)
++{
++   global uint64_t *header = (global uint64_t *)src;
++   uint32_t instances = header[6];
++   global uint32_t *image = src + HK_BVH_SERIAL_HEADER_WORDS + instances * 2;
++
++   hk_bvh_copy_words(dst, image, cl_global_id.x, image[HK_BVH_COMPACTED_SIZE],
++                     header + 7, image[HK_BVH_LEAF_OFFSET], instances);
++}
++
++/* kind: 0 compacted/structure size, 1 serialization size, 2 pointer count. */
++KERNEL(1)
++libagx_hk_bvh_property(global uint32_t *src, global uint64_t *report,
++                       uint32_t kind)
++{
++   if (kind == 2)
++      *report = src[HK_BVH_INSTANCE_COUNT];
++   else if (kind == 1)
++      *report = src[HK_BVH_SERIALIZATION_SIZE];
++   else
++      *report = src[HK_BVH_COMPACTED_SIZE];
++}
+diff --git a/src/asahi/vulkan/bvh/encode.comp b/src/asahi/vulkan/bvh/encode.comp
+index 658ac6beb9b..2f9a57bbe9d 100644
+--- a/src/asahi/vulkan/bvh/encode.comp
++++ b/src/asahi/vulkan/bvh/encode.comp
+@@ -146,14 +146,14 @@ invert_affine(mat3x4 otw)
+ }
+ 
+ void
+-encode_leaf(uint32_t index, uint32_t leaf_nodes_offset)
++encode_leaf(uint32_t ir_index, uint32_t out_index, uint32_t leaf_nodes_offset)
+ {
+    uint32_t ir_size = ir_leaf_node_size();
+    uint32_t out_size = output_leaf_node_size();
+ 
+-   VOID_REF ir_leaf = OFFSET(args.intermediate_bvh, index * ir_size);
++   VOID_REF ir_leaf = OFFSET(args.intermediate_bvh, ir_index * ir_size);
+    VOID_REF out_leaf =
+-      OFFSET(args.output_bvh, leaf_nodes_offset + index * out_size);
++      OFFSET(args.output_bvh, leaf_nodes_offset + out_index * out_size);
+ 
+    switch (args.geometry_type) {
+    case VK_GEOMETRY_TYPE_TRIANGLES_KHR: {
+@@ -233,10 +233,14 @@ encode_internal(uint32_t index, uint32_t internal_count,
+       DEREF(dst).bounds[child] = inflate(DEREF(ir_node).aabb);
+ 
+       if (ir_child_offset < args.root_offset) {
+-         uint32_t leaf_index = ir_child_offset / ir_size;
++         /* The builder keeps each leaf at its primitive's index, inactive
++          * ones included, so active leaves are not the first ones. Each leaf
++          * has one parent, which encodes it into the next free output slot:
++          * the leaf array then holds exactly the active leaves. */
++         uint32_t slot = atomicAdd(DEREF(args.header).dst_leaf_node_offset, 1);
++         encode_leaf(ir_child_offset / ir_size, slot, leaf_nodes_offset);
+          DEREF(dst).children[child] =
+-            (leaf_nodes_offset + leaf_index * out_size) |
+-            output_leaf_node_type();
++            (leaf_nodes_offset + slot * out_size) | output_leaf_node_type();
+       } else {
+          uint32_t src_index =
+             (ir_child_offset - args.root_offset) / SIZEOF(vk_ir_box_node);
+@@ -279,8 +283,4 @@ main()
+ 
+    if (id < internal_count)
+       encode_internal(id, internal_count, leaf_nodes_offset);
+-
+-   uint32_t leaf_id = id - args.internal_node_bound;
+-   if (id >= args.internal_node_bound && leaf_id < leaf_count)
+-      encode_leaf(leaf_id, leaf_nodes_offset);
+ }
+diff --git a/src/asahi/vulkan/hk_acceleration_structure.c b/src/asahi/vulkan/hk_acceleration_structure.c
+index b9a788c9dcb..e4a71662f91 100644
+--- a/src/asahi/vulkan/hk_acceleration_structure.c
++++ b/src/asahi/vulkan/hk_acceleration_structure.c
+@@ -1116,11 +1116,11 @@ hk_encode_as(VkCommandBuffer commandBuffer,
+                               VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(args),
+                               &args);
+ 
+-   /* One invocation per output node.  The shader clamps against the counts
+-    * the builder wrote into the header, which can be smaller than this bound
+-    * when leaves turn out inactive. */
+-   hk_cmd_dispatch_unaligned(commandBuffer,
+-                             internal_bound + state->leaf_node_count, 1, 1);
++   /* One invocation per internal node, which also encodes its leaf
++    * children.  The shader clamps against the count the builder wrote into
++    * the header, which can be smaller than this bound when leaves turn out
++    * inactive. */
++   hk_cmd_dispatch_unaligned(commandBuffer, internal_bound, 1, 1);
+ }
+ 
+ static void hk_write_buffer_cp(VkCommandBuffer commandBuffer, VkDeviceAddress addr,
+diff --git a/src/asahi/vulkan/hk_cmd_draw.c b/src/asahi/vulkan/hk_cmd_draw.c
+index 26bc15a6da1..56a071ded08 100644
+--- a/src/asahi/vulkan/hk_cmd_draw.c
++++ b/src/asahi/vulkan/hk_cmd_draw.c
+@@ -15034,7 +15034,7 @@ hk_agx3_emit_indirect_multi(struct hk_cmd_buffer *cmd,
+       cs->stats.calls += emitted;
+       cs->stats.cmds += emitted;
+       hk_upload_stat(cmd, draws, emitted);
+-      hk_g17p_note_layer_zero_draw(cmd, cs);
++      hk_note_attachmentless_draw(cmd, cs);
+       hk_note_pre_raster_images(cmd, cs);
+       hk_m5_note_render_resources(cmd, cs);
+    }
+diff --git a/src/asahi/vulkan/hk_m5_acceleration_structure.c b/src/asahi/vulkan/hk_m5_acceleration_structure.c
+index f3418d8c679..20187a15006 100644
+--- a/src/asahi/vulkan/hk_m5_acceleration_structure.c
++++ b/src/asahi/vulkan/hk_m5_acceleration_structure.c
+@@ -1044,7 +1044,9 @@ hk_cmd_fill_buffer_addr(VkCommandBuffer commandBuffer, VkDeviceAddress addr,
+ VkResult
+ hk_m5_backend_device_init_accel_struct_state(struct hk_device *dev)
+ {
+-   dev->m5_native_as = agx_chip_g17_m5(dev->dev.chip);
++   /* The software traversal (ASAHI_M5_SOFT_RT) runs over the common BVH layout, so it excludes the native builder. */
++   dev->m5_native_as = agx_chip_g17_m5(dev->dev.chip) &&
++                       !hk_m5_soft_rt_enabled(&dev->dev);
+    dev->accel_struct_args = (struct vk_acceleration_structure_build_args){
+       .subgroup_size = 32,
+       .bvh_bounds_offset = dev->m5_native_as ? 0x50 :
+@@ -1233,6 +1235,35 @@ hk_m5_backend_CmdBuildAccelerationStructuresKHR(
+    free(nonempty_ranges);
+ }
+ 
++/* Structures in the common BVH layout (hk_bvh.h), built by the common
++ * builder when the native one is off, are copied by libagx's hk_bvh kernels,
++ * which read these header words. Each invocation copies 16 bytes. */
++static_assert(offsetof(struct hk_bvh_header, compacted_size) == 6 * 4, "hk_bvh kernels");
++static_assert(offsetof(struct hk_bvh_header, serialization_size) == 7 * 4, "hk_bvh kernels");
++static_assert(offsetof(struct hk_bvh_header, instance_count) == 8 * 4, "hk_bvh kernels");
++static_assert(offsetof(struct hk_bvh_header, leaf_nodes_offset) == 9 * 4, "hk_bvh kernels");
++static_assert(sizeof(struct vk_accel_struct_serialization_header) == 14 * 4, "hk_bvh kernels");
++static_assert(sizeof(struct hk_bvh_instance_node) == 120, "hk_bvh kernels");
++
++static uint32_t
++hk_bvh_copy_threads(struct hk_cmd_buffer *cmd, struct vk_acceleration_structure *as)
++{
++   if (!as->size || DIV_ROUND_UP(as->size, 16) > UINT32_MAX) {
++      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
++      return 0;
++   }
++   return DIV_ROUND_UP(as->size, 16);
++}
++
++/* The compatibility UUID of serialized common BVH structures: the driver
++ * UUID, distinguished from the native layout's. */
++static void
++hk_bvh_compat_uuid(const struct hk_physical_device *pdev, uint32_t uuid[4])
++{
++   memcpy(uuid, pdev->vk.properties.driverUUID, 4 * sizeof(uint32_t));
++   uuid[3] ^= 0x6276686b;
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ hk_m5_backend_GetDeviceAccelerationStructureCompatibilityKHR(
+    VkDevice _device, const VkAccelerationStructureVersionInfoKHR *pVersionInfo,
+@@ -1241,8 +1272,16 @@ hk_m5_backend_GetDeviceAccelerationStructureCompatibilityKHR(
+    VK_FROM_HANDLE(hk_device, dev, _device);
+    struct hk_physical_device *pdev = hk_device_physical(dev);
+ 
+-   bool compat = memcmp(pVersionInfo->pVersionData,
+-                        pdev->vk.properties.driverUUID, VK_UUID_SIZE) == 0;
++   /* The driver UUID, then the layout's compatibility UUID: the native
++    * layout repeats the driver UUID. */
++   uint32_t expected[8];
++   memcpy(expected, pdev->vk.properties.driverUUID, VK_UUID_SIZE);
++   if (dev->m5_native_as)
++      memcpy(expected + 4, pdev->vk.properties.driverUUID, VK_UUID_SIZE);
++   else
++      hk_bvh_compat_uuid(pdev, expected + 4);
++   bool compat = memcmp(pVersionInfo->pVersionData, expected,
++                        2 * VK_UUID_SIZE) == 0;
+    *pCompatibility = compat
+                         ? VK_ACCELERATION_STRUCTURE_COMPATIBILITY_COMPATIBLE_KHR
+                         : VK_ACCELERATION_STRUCTURE_COMPATIBILITY_INCOMPATIBLE_KHR;
+@@ -1275,12 +1314,19 @@ hk_m5_backend_CmdCopyAccelerationStructureKHR(
+    VK_FROM_HANDLE(vk_acceleration_structure, src, info->src);
+    VK_FROM_HANDLE(vk_acceleration_structure, dst, info->dst);
+    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+-   if (!dev->m5_native_as ||
+-       (info->mode != VK_COPY_ACCELERATION_STRUCTURE_MODE_CLONE_KHR &&
+-        info->mode != VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR)) {
++   if (info->mode != VK_COPY_ACCELERATION_STRUCTURE_MODE_CLONE_KHR &&
++       info->mode != VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR) {
+       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+       return;
+    }
++   if (!dev->m5_native_as) {
++      uint32_t threads = hk_bvh_copy_threads(cmd, src);
++      if (threads)
++         libagx_hk_bvh_copy(cmd, agx_1d(threads), AGX_BARRIER_ALL,
++                            vk_acceleration_structure_get_va(dst),
++                            vk_acceleration_structure_get_va(src));
++      return;
++   }
+    uint32_t threads = hk_as_copy_threads(cmd, src);
+    if (!threads)
+       return;
+@@ -1297,11 +1343,25 @@ hk_m5_backend_CmdCopyAccelerationStructureToMemoryKHR(
+    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(vk_acceleration_structure, src, info->src);
+    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+-   if (!dev->m5_native_as ||
+-       info->mode != VK_COPY_ACCELERATION_STRUCTURE_MODE_SERIALIZE_KHR) {
++   if (info->mode != VK_COPY_ACCELERATION_STRUCTURE_MODE_SERIALIZE_KHR) {
+       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+       return;
+    }
++   if (!dev->m5_native_as) {
++      uint32_t threads = hk_bvh_copy_threads(cmd, src);
++      if (!threads)
++         return;
++      const struct hk_physical_device *pdev = hk_device_physical(dev);
++      uint32_t driver[4], compat[4];
++      memcpy(driver, pdev->vk.properties.driverUUID, sizeof(driver));
++      hk_bvh_compat_uuid(pdev, compat);
++      libagx_hk_bvh_serialize(cmd, agx_1d(threads), AGX_BARRIER_ALL,
++                              info->dst.deviceAddress,
++                              vk_acceleration_structure_get_va(src),
++                              driver[0], driver[1], driver[2], driver[3],
++                              compat[0], compat[1], compat[2], compat[3]);
++      return;
++   }
+    uint32_t threads = hk_as_copy_threads(cmd, src);
+    if (!threads)
+       return;
+@@ -1320,11 +1380,20 @@ hk_m5_backend_CmdCopyMemoryToAccelerationStructureKHR(
+    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(vk_acceleration_structure, dst, info->dst);
+    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+-   if (!dev->m5_native_as ||
+-       info->mode != VK_COPY_ACCELERATION_STRUCTURE_MODE_DESERIALIZE_KHR) {
++   if (info->mode != VK_COPY_ACCELERATION_STRUCTURE_MODE_DESERIALIZE_KHR) {
+       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+       return;
+    }
++   if (!dev->m5_native_as) {
++      /* A serialized handle is the referenced structure's address, which is
++       * what an instance node holds. */
++      uint32_t threads = hk_bvh_copy_threads(cmd, dst);
++      if (threads)
++         libagx_hk_bvh_deserialize(cmd, agx_1d(threads), AGX_BARRIER_ALL,
++                                   vk_acceleration_structure_get_va(dst),
++                                   info->src.deviceAddress);
++      return;
++   }
+    uint32_t threads = hk_as_copy_threads(cmd, dst);
+    if (!threads)
+       return;
+diff --git a/src/asahi/vulkan/hk_nir_ray_tracing.c b/src/asahi/vulkan/hk_nir_ray_tracing.c
+index 839fbcde006..1384888dc5b 100644
+--- a/src/asahi/vulkan/hk_nir_ray_tracing.c
++++ b/src/asahi/vulkan/hk_nir_ray_tracing.c
+@@ -82,6 +82,11 @@ hk_build_intersect_ray_box(nir_builder *b, nir_def **node_data, nir_def *ray_tma
+    const struct glsl_type *vec2_type = glsl_vector_type(GLSL_TYPE_FLOAT, 2);
+    const struct glsl_type *uvec2_type = glsl_vector_type(GLSL_TYPE_UINT, 2);
+ 
++   /* Keep the slab test's float math exact, with infinities and NaNs, as in
++    * RADV's software box test. */
++   const unsigned old_math_ctrl = b->fp_math_ctrl;
++   b->fp_math_ctrl |= nir_fp_exact | nir_fp_preserve_nan | nir_fp_preserve_inf;
++
+    nir_variable *distances =
+       nir_variable_create(b->shader, nir_var_shader_temp, vec2_type, "distances");
+    nir_store_var(b, distances, nir_imm_vec2(b, INFINITY, INFINITY), 0xf);
+@@ -161,6 +166,7 @@ hk_build_intersect_ray_box(nir_builder *b, nir_def **node_data, nir_def *ray_tma
+    }
+    nir_pop_if(b, NULL);
+ 
++   b->fp_math_ctrl = old_math_ctrl;
+    return nir_load_var(b, child_indices);
+ }
+ 
+@@ -191,6 +197,14 @@ hk_build_intersect_ray_tri(nir_builder *b, nir_def **node_data, nir_def *ray_tma
+ {
+    const struct glsl_type *vec4_type = glsl_vector_type(GLSL_TYPE_FLOAT, 4);
+ 
++   /* Watertightness needs each edge function rounded exactly as written: the
++    * two triangles of a shared edge then compute it with opposite signs, and
++    * the edge rules below hit exactly one of them. A fused multiply-add
++    * rounds the two orders differently, which hits both or neither. As in
++    * RADV's software triangle test. */
++   const unsigned old_math_ctrl = b->fp_math_ctrl;
++   b->fp_math_ctrl |= nir_fp_exact | nir_fp_preserve_nan | nir_fp_preserve_inf;
++
+    const uint32_t coord_offsets[3] = {
+       offsetof(struct hk_bvh_triangle_node, coords[0]),
+       offsetof(struct hk_bvh_triangle_node, coords[1]),
+@@ -375,6 +389,7 @@ hk_build_intersect_ray_tri(nir_builder *b, nir_def **node_data, nir_def *ray_tma
+    }
+    nir_pop_if(b, NULL);
+ 
++   b->fp_math_ctrl = old_math_ctrl;
+    return nir_load_var(b, result);
+ }
+ 
+diff --git a/src/asahi/vulkan/hk_physical_device.c b/src/asahi/vulkan/hk_physical_device.c
+index 4d87e9f77d8..6554dfe169c 100644
+--- a/src/asahi/vulkan/hk_physical_device.c
++++ b/src/asahi/vulkan/hk_physical_device.c
+@@ -1300,14 +1300,15 @@ hk_get_device_properties(const struct agx_device *dev,
+        * other chips keep the largest allowed, 32.
+        *
+        * Trace recursion is unrolled into the megakernel at compile time up
+-       * to three levels. G17P runs deeper pipelines as continuations
+-       * (hk_rt_cont_split) and reports the specification's maximum of 31;
++       * to three levels. G17P and M5 run deeper pipelines as continuations
++       * (hk_rt_cont_split) and report the specification's maximum of 31;
+        * legacy generations retain their limit of three.
+        *
+        * maxRayDispatchInvocationCount is bounded by what one compute dispatch
+        * can launch, since the launch is exactly a compute dispatch. */
+       .shaderGroupHandleSize = HK_RAY_TRACING_GROUP_HANDLE_SIZE,
+-      .maxRayRecursionDepth = dev->chip == AGX_CHIP_G17P ?
++      .maxRayRecursionDepth =
++         dev->chip == AGX_CHIP_G17P || agx_chip_g17_m5(dev->chip) ?
+          HK_G17P_MAX_RAY_RECURSION_DEPTH : HK_MAX_RAY_RECURSION_DEPTH,
+       .maxShaderGroupStride = 16384,
+       .shaderGroupBaseAlignment = 64,
+@@ -2259,9 +2260,18 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
+       supported_extensions.KHR_ray_tracing_position_fetch = true;
+    }
+ 
++   if (hk_m5_soft_rt_enabled(&pdev->dev)) {
++      /* Shader traversal of the common BVH: no intersector programs and no
++       * native query state, so nothing beyond ordinary compute. */
++      supported_extensions.KHR_acceleration_structure = true;
++      supported_extensions.KHR_deferred_host_operations = true;
++      supported_extensions.KHR_ray_query = true;
++      supported_extensions.KHR_ray_tracing_pipeline = true;
++      supported_extensions.KHR_ray_tracing_maintenance1 = true;
++   }
+    /* The native M5 builder is available by default. Traversal is not
+     * implemented for this format, so ray queries and ray pipelines stay off. */
+-   if (agx_chip_g17_m5(pdev->dev.chip)) {
++   else if (agx_chip_g17_m5(pdev->dev.chip)) {
+       supported_extensions.KHR_acceleration_structure = true;
+       supported_extensions.KHR_deferred_host_operations = true;
+    }
+diff --git a/src/asahi/vulkan/hk_private.h b/src/asahi/vulkan/hk_private.h
+index 55a81a864ed..88184803b44 100644
+--- a/src/asahi/vulkan/hk_private.h
++++ b/src/asahi/vulkan/hk_private.h
+@@ -124,6 +124,20 @@ hk_g16s_as_enabled(const struct agx_device *dev)
+           (dev->params.features & required) == required;
+ }
+ 
++/* M5 ray tracing through the software traversal (hk_nir_ray_tracing.c) over
++ * the common BVH. Its traversal stack lives in per-thread private memory,
++ * which M5 compute sizes through the per-dispatch storage declarations.
++ * Opt-in until the ray tracing CTS passes on G17S; the native
++ * ASAHI_M5_NATIVE_AS profile takes precedence.
++ */
++static inline bool
++hk_m5_soft_rt_enabled(const struct agx_device *dev)
++{
++   return agx_chip_g17_m5(dev->chip) &&
++          (dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_RESOURCES) &&
++          debug_get_bool_option("ASAHI_M5_SOFT_RT", false);
++}
++
+ static inline bool
+ hk_gen1_as_enabled(const struct agx_device *dev)
+ {
+diff --git a/src/asahi/vulkan/hk_query_pool.c b/src/asahi/vulkan/hk_query_pool.c
+index d92547d3a56..7ba37345153 100644
+--- a/src/asahi/vulkan/hk_query_pool.c
++++ b/src/asahi/vulkan/hk_query_pool.c
+@@ -232,7 +232,10 @@ hk_CmdWriteAccelerationStructuresPropertiesKHR(
+       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+       return;
+    }
+-   if ((!dev->g17p_native_as && !dev->m5_native_as) || pool->vk.query_type != queryType ||
++   /* M5 without the native builder keeps the common BVH layout. */
++   const bool m5_common_bvh = agx_chip_g17_m5(dev->dev.chip) && !dev->m5_native_as;
++   if ((!dev->g17p_native_as && !dev->m5_native_as && !m5_common_bvh) ||
++       pool->vk.query_type != queryType ||
+        firstQuery > pool->vk.query_count ||
+        accelerationStructureCount > pool->vk.query_count - firstQuery) {
+       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+@@ -252,6 +255,10 @@ hk_CmdWriteAccelerationStructuresPropertiesKHR(
+             queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR ? 0 :
+             queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR ? 1 :
+             queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR ? 2 : 3);
++      } else if (m5_common_bvh) {
++         libagx_hk_bvh_property(cmd, agx_1d(1), AGX_BARRIER_ALL,
++            vk_acceleration_structure_get_va(as),
++            hk_query_report_addr(dev, pool, firstQuery + i), kind);
+       } else {
+          libagx_agx3_as_property(cmd, agx_1d(1), AGX_BARRIER_ALL,
+             ALIGN_POT(vk_acceleration_structure_get_va(as), UINT64_C(1024)),
+diff --git a/src/asahi/vulkan/hk_ray_tracing_core.h b/src/asahi/vulkan/hk_ray_tracing_core.h
+index 695bb5f3b1f..18cf8630fe4 100644
+--- a/src/asahi/vulkan/hk_ray_tracing_core.h
++++ b/src/asahi/vulkan/hk_ray_tracing_core.h
+@@ -53,7 +53,7 @@ extern "C" {
+  * decision, not a hardware limit. Keep the legacy limit unchanged.
+  */
+ #define HK_MAX_RAY_RECURSION_DEPTH 3
+-/* Pipelines up to this depth keep the inlined megakernel. Deeper G17P
++/* Pipelines up to this depth keep the inlined megakernel. Deeper G17P and M5
+  * pipelines run their stages as continuations from one scheduler loop, which
+  * holds one copy of every stage and of traversal at any depth. */
+ #define HK_RT_INLINE_MAX_RAY_RECURSION_DEPTH 3
+diff --git a/src/asahi/vulkan/hk_ray_tracing_pipeline.c b/src/asahi/vulkan/hk_ray_tracing_pipeline.c
+index c87a7ae2263..7032d8a7474 100644
+--- a/src/asahi/vulkan/hk_ray_tracing_pipeline.c
++++ b/src/asahi/vulkan/hk_ray_tracing_pipeline.c
+@@ -351,6 +351,8 @@ struct hk_rt_compiler {
+     * (procedural) hit; triangle hits derive theirs from the facing bit. */
+    nir_variable *native_hit_kind;
+    nir_variable *native_hit_attribs;
++   /* Software traversal: the committed hit's attributes. */
++   nir_variable *committed_hit_attribs;
+ 
+    struct hash_table **functions;
+    struct hash_table *function_depths;
+@@ -987,6 +989,50 @@ hk_native_commit_report(nir_builder *b, struct hk_rt_compiler *compiler,
+    }
+ }
+ 
++/* Software traversal. A candidate writes its attributes into the frame and
++ * a later rejected candidate can overwrite the committed hit's there, so each
++ * commit keeps a copy, which is put back once traversal ends. */
++static nir_deref_instr *
++hk_rt_committed_attrib(nir_builder *b, struct hk_rt_compiler *compiler,
++                       unsigned word)
++{
++   if (!compiler->committed_hit_attribs) {
++      compiler->committed_hit_attribs = nir_variable_create(b->shader,
++         nir_var_shader_temp,
++         glsl_array_type(glsl_uint_type(), HK_RAY_HIT_ATTRIBS_SIZE / 4, 0),
++         "rt.committed_hit_attribs");
++   }
++   return nir_build_deref_array_imm(
++      b, nir_build_deref_var(b, compiler->committed_hit_attribs), word);
++}
++
++/* In the intersection stage, whose scratch is frame-relative. */
++static void
++hk_rt_commit_report_attribs(nir_builder *b, struct hk_rt_compiler *compiler)
++{
++   for (unsigned i = 0; i < HK_RAY_HIT_ATTRIBS_SIZE / 4; ++i) {
++      nir_store_deref(b, hk_rt_committed_attrib(b, compiler, i),
++                      nir_load_scratch(b, 1, 32, nir_imm_int(b, 4 * i),
++                                       .align_mul = 4), 0x1);
++   }
++}
++
++static void
++hk_rt_restore_committed_attribs(nir_builder *b, struct hk_rt_compiler *compiler)
++{
++   if (!compiler->committed_hit_attribs)
++      return;
++   struct hk_rt_shader_state *state = &compiler->state;
++   nir_def *frame = nir_load_var(b, state->stack_ptr);
++   nir_push_if(b, nir_load_var(b, state->traversal.hit));
++   for (unsigned i = 0; i < HK_RAY_HIT_ATTRIBS_SIZE / 4; ++i) {
++      nir_store_scratch(b, nir_load_deref(b, hk_rt_committed_attrib(b, compiler, i)),
++                        nir_iadd_imm(b, frame, 4 * i), .align_mul = 4,
++                        .write_mask = 0x1);
++   }
++   nir_pop_if(b, NULL);
++}
++
+ static bool
+ hk_lower_isec_intrinsic(nir_builder *b, nir_intrinsic_instr *instr, void *data)
+ {
+@@ -1037,11 +1083,12 @@ hk_lower_isec_intrinsic(nir_builder *b, nir_intrinsic_instr *instr, void *data)
+                        nir_ior(b, terminate, prev_terminate), 0x1);
+ 
+          /* Commit before terminateRay returns from the intersection stage. */
+-         if (compiler->native_agx) {
+-            nir_push_if(b, nir_load_var(b, state->accept));
++         nir_push_if(b, nir_load_var(b, state->accept));
++         if (compiler->native_agx)
+             hk_native_commit_report(b, compiler, t, hit_kind);
+-            nir_pop_if(b, NULL);
+-         }
++         else
++            hk_rt_commit_report_attribs(b, compiler);
++         nir_pop_if(b, NULL);
+          nir_push_if(b, terminate);
+          nir_jump(b, nir_jump_return);
+          nir_pop_if(b, NULL);
+@@ -1051,6 +1098,8 @@ hk_lower_isec_intrinsic(nir_builder *b, nir_intrinsic_instr *instr, void *data)
+       {
+          if (compiler->native_agx && !isec_state->ahit)
+             hk_native_commit_report(b, compiler, t, hit_kind);
++         else if (!compiler->native_agx && !isec_state->ahit)
++            hk_rt_commit_report_attribs(b, compiler);
+          nir_store_var(b, commit, nir_imm_true(b), 0x1);
+       }
+       nir_push_else(b, NULL);
+@@ -1232,6 +1281,10 @@ hk_handle_triangle_intersection(nir_builder *b,
+    {
+       nir_store_var(b, state->sbt_index, sbt_index, 0x1);
+       nir_store_var(b, state->traversal.hit, nir_imm_true(b), 0x1);
++      for (unsigned i = 0; i < 2; ++i) {
++         nir_store_deref(b, hk_rt_committed_attrib(b, compiler, i),
++                         nir_channel(b, intersection->barycentrics, i), 0x1);
++      }
+ 
+       nir_break_if(b, nir_load_var(b, state->terminate));
+    }
+@@ -1493,8 +1546,10 @@ hk_rt_emit_traversal(nir_builder *b, struct hk_rt_compiler *compiler,
+    if (compiler->native_agx)
+       hk_trace_ray_native(b, compiler, accel_struct, flags, cull_mask,
+                       origin, tmin, dir, tmax);
+-   else
++   else {
+       hk_build_ray_traversal(b, &args);
++      hk_rt_restore_committed_attribs(b, compiler);
++   }
+    nir_pop_if(b, NULL);
+ }
+ 
+@@ -1827,8 +1882,10 @@ hk_hit_object_trace(nir_builder *b, struct hk_rt_compiler *compiler,
+    if (compiler->native_agx)
+       hk_trace_ray_native(b, compiler, accel_struct, flags, cull_mask,
+                           origin, tmin, dir, tmax);
+-   else
++   else {
+       hk_build_ray_traversal(b, &args);
++      hk_rt_restore_committed_attribs(b, compiler);
++   }
+    nir_pop_if(b, NULL);
+ 
+    nir_def *hit = nir_load_var(b, state->traversal.hit);
+@@ -2135,6 +2192,8 @@ hk_hit_object_load(nir_builder *b, struct hk_rt_compiler *compiler,
+ /* Keeps the stack and the backend's spills inside the 64 KiB thread-private
+  * frame that static TPS offsets can address. */
+ #define HK_RT_CONT_MAX_STACK_SIZE (48 * 1024)
++/* That frame: the most scratch an M5 compute launch can address. */
++#define HK_M5_RT_MAX_SCRATCH_B (1u << 16)
+ 
+ static bool
+ hk_rt_cont_hoist_builtin(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+@@ -3766,9 +3825,15 @@ hk_compile_rt_kernel(
+     * is small. Reject that expansion before NIR allocates gigabytes and
+     * drives the system into reclaim. This is a compiler resource limit, not
+     * a substitute for the advertised depth bound. Legacy generations are
+-    * unchanged.
++    * unchanged. M5 inlines its software traversal at every level, so its
++    * inlined pipelines up to the legacy depth can exceed this budget yet
++    * compile; there the guard applies only above that depth, where it bounds
++    * the pipelines the continuation split declines (a continuation kernel
++    * holds each stage once and stays well inside it).
+     */
+-   if (dev->dev.chip == AGX_CHIP_G17P &&
++   if ((dev->dev.chip == AGX_CHIP_G17P ||
++        (agx_chip_g17_m5(dev->dev.chip) &&
++         compiler.max_depth > HK_RT_INLINE_MAX_RAY_RECURSION_DEPTH)) &&
+        !hk_rt_inlining_fits(b->shader, 1u << 20)) {
+       ralloc_free(b->shader);
+       return vk_errorf(dev, VK_ERROR_OUT_OF_HOST_MEMORY,
+@@ -3896,8 +3961,28 @@ hk_compile_rt_kernel(
+       .push_constant_ranges = NULL,
+    };
+ 
+-   return hk_compile_shader(dev, &info, NULL, &dev->vk.enabled_features,
+-                            pAllocator, &kernel->shader);
++   VkResult result = hk_compile_shader(dev, &info, NULL,
++                                       &dev->vk.enabled_features, pAllocator,
++                                       &kernel->shader);
++
++   /* M5 launches compute with static thread-private addresses, which reach
++    * HK_M5_RT_MAX_SCRATCH_B (hk_dispatch_m5_native). Continuations keep their
++    * stack below it, but an inlined pipeline's stack grows with every level.
++    * Refuse a kernel above it at creation, rather than when a command buffer
++    * records the trace. */
++   if (result == VK_SUCCESS && agx_chip_g17_m5(dev->dev.chip)) {
++      const struct hk_shader *s = hk_only_variant(kernel->shader);
++      if (s->b.info.scratch_size > HK_M5_RT_MAX_SCRATCH_B ||
++          (s->only_linked &&
++           s->only_linked->b.scratch_size > HK_M5_RT_MAX_SCRATCH_B)) {
++         hk_api_shader_destroy(&dev->vk, &kernel->shader->vk, pAllocator);
++         kernel->shader = NULL;
++         return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                          "RT kernel needs more than %u bytes of scratch",
++                          HK_M5_RT_MAX_SCRATCH_B);
++      }
++   }
++   return result;
+ }
+ 
+ /*
+@@ -4489,8 +4574,9 @@ hk_create_ray_tracing_pipeline(
+       vk_rt_pipeline_create_flags(create_info);
+ 
+    /* Keep the existing defensive ceiling before key construction or NIR
+-    * cloning. G17P advertises 31 levels; legacy generations three. */
+-   const uint32_t max_depth = dev->dev.chip == AGX_CHIP_G17P ?
++    * cloning. G17P and M5 advertise 31 levels; legacy generations three. */
++   const uint32_t max_depth =
++      dev->dev.chip == AGX_CHIP_G17P || agx_chip_g17_m5(dev->dev.chip) ?
+       HK_G17P_MAX_REQUESTED_RAY_RECURSION_DEPTH : HK_MAX_RAY_RECURSION_DEPTH;
+    if (create_info->maxPipelineRayRecursionDepth > max_depth)
+       return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,

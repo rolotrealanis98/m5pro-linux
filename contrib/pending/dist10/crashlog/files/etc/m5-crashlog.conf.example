@@ -1,0 +1,3 @@
+# /etc/m5-crashlog.conf - where m5-crashlog ship sends. First reachable wins: put the Studio's Tailscale name first (works
+# from anywhere), its LAN address second. Never commit the real file.
+RECEIVERS="studio-tailscale-name:6667 192.0.2.10:6667"

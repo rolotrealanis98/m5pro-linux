@@ -1,0 +1,12 @@
+[Unit]
+Description=m5-crashlog: ship kernel log, heartbeat and the autopsy to the receiver (Wi-Fi LAN or Tailscale)
+After=network-online.target m5-crashlog-autopsy.service
+Wants=network-online.target
+ConditionPathExists=/etc/m5-crashlog.conf
+[Service]
+ExecStart=/usr/local/sbin/m5-crashlog ship
+Restart=always
+RestartSec=5
+Nice=10
+[Install]
+WantedBy=multi-user.target

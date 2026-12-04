@@ -20,5 +20,12 @@ if [ -n "$cur" ] && [ -n "$up" ] && [ "$up" -ge $((WIN + 15)) ] && [ -r "$S" ]; 
         [ "$d" -lt "$THRESH_MIB" ] && burst=0
     fi
 fi
-[ "$burst" = 1 ] && sleep "$WAIT"
+if [ "$burst" = 1 ]; then
+    # Look off while waiting: the keyboard and panel backlights otherwise stay lit for the whole wait (owner, 2026-11-25).
+    for b in /sys/class/leds/kbd_backlight/brightness /sys/class/backlight/*/brightness; do
+        [ -w "$b" ] && echo 0 > "$b" 2>/dev/null
+    done
+    echo "<5>m5pro-settle: waiting ${WAIT} s for the SSD after a write burst" 2>/dev/null > /dev/kmsg
+    sleep "$WAIT"
+fi
 exit 0

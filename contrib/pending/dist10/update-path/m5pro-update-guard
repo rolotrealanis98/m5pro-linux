@@ -1,0 +1,628 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""m5pro-update-guard: keeps the native `omarchy update` (bar button) from breaking held builds and local customizations.
+
+  hook                  pacman PreTransaction (root, stdin = target names): refuse an upgrade that drops a soname a HELD or
+                        hand-built program links (the hyprgraphics/libjxl class). Exit 1 aborts the transaction, nothing installed.
+  snapshot-pre          (user) copy every path in custom-paths.conf before the update changes anything (baseline)
+  verify [--apply]      (user) compare against the baseline after the update; --apply re-applies what Omarchy overwrote
+  bless                 (user) take the current state as the known-good baseline (no update running)
+  plan [--json]         (read-only) what the next update would do to the held set and to the customizations
+Stdlib only. Tests: tests/test_guard.py (fake pacman, fake home, synthetic ELF). Env overrides (tests): M5PRO_GUARD_ROOT,
+M5PRO_GUARD_HOME, M5PRO_GUARD_CONF, M5PRO_GUARD_STATE, M5PRO_GUARD_PACMAN (path of a pacman stand-in), M5PRO_GUARD_LDCONFIG.
+"""
+import fnmatch, glob, hashlib, json, os, re, shutil, struct, subprocess, sys, time
+
+CONF_DIR = os.environ.get("M5PRO_GUARD_CONF", "/etc/m5pro/safe-update")
+ROOT = os.environ.get("M5PRO_GUARD_ROOT", "")
+PACMAN = os.environ.get("M5PRO_GUARD_PACMAN", "pacman")
+LDCONFIG = os.environ.get("M5PRO_GUARD_LDCONFIG", "ldconfig")
+MAX_COPY = 2 * 1024 * 1024
+REUSE_SECONDS = 30 * 60
+
+
+def home():
+    return os.environ.get("M5PRO_GUARD_HOME") or os.path.expanduser("~")
+
+
+def state_dir():
+    return os.environ.get("M5PRO_GUARD_STATE") or os.path.join(home(), ".local/state/m5pro-custom")
+
+
+def run(cmd, check=False):
+    p = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+    if check and p.returncode:
+        raise RuntimeError("%s: %s" % (cmd, p.stderr.strip()))
+    return p.returncode, p.stdout
+
+
+def pac(*args):
+    return run([PACMAN, *args])
+
+
+# ------------------------------------------------------------------------------------------------ config
+def read_lines(path):
+    try:
+        with open(path) as f:
+            return [l.rstrip("\n") for l in f]
+    except OSError:
+        return []
+
+
+def holds_conf():
+    """holds.conf directives -> {key: [words]}"""
+    d = {}
+    for l in read_lines(os.path.join(CONF_DIR, "holds.conf")):
+        l = l.split("#", 1)[0].strip()
+        if not l:
+            continue
+        k, *w = l.split()
+        d.setdefault(k, []).extend(w)
+    return d
+
+
+def guard_conf():
+    """guard.conf: `elf-dir GLOB`, `soname-allow PKG [SONAME]`, `keep-pkg NAME`"""
+    d = {"elf-dir": [], "soname-allow": [], "keep-pkg": []}
+    for l in read_lines(os.path.join(CONF_DIR, "guard.conf")):
+        l = l.split("#", 1)[0].strip()
+        if l:
+            k, *w = l.split(None, 1)
+            if k in d:
+                d[k].append(w[0] if w else "")
+    return d
+
+
+def installed():
+    rc, out = pac("-Q")
+    return {l.split()[0]: l.split()[1] for l in out.splitlines() if len(l.split()) >= 2}
+
+
+def ignore_words():
+    words = []
+    for l in read_lines(os.path.join(ROOT, "etc/pacman.conf")):
+        m = re.match(r"\s*IgnorePkg\s*=\s*([^#]*)", l)
+        if m:
+            words += m.group(1).split()
+    return words
+
+
+def match_installed(patterns, inst):
+    out = set()
+    for p in patterns:
+        out |= {n for n in inst if fnmatch.fnmatch(n, p)}
+    return out
+
+
+def root_packages(inst):
+    """packages whose programs must keep working: held, protected, hand-built (foreign)"""
+    h = holds_conf()
+    pats = h.get("hold", []) + h.get("protect", []) + ignore_words()
+    roots = match_installed(pats, inst)
+    rc, out = pac("-Qmq")
+    roots |= {n for n in out.split() if n in inst}
+    # the kernel/boot family is held by name but has no userspace ELF closure worth scanning
+    return {r for r in roots if not re.match(r"(linux|m1n1|uboot|u-boot|limine|mkinitcpio|dracut|grub|asahi-|omarchy-mac|plymouth)", r)}
+
+
+# ------------------------------------------------------------------------------------------------ ELF
+def elf_needed(path):
+    """DT_NEEDED sonames of an ELF64 little-endian file; [] for anything else"""
+    try:
+        with open(path, "rb") as f:
+            h = f.read(64)
+            if len(h) < 64 or h[:4] != b"\x7fELF" or h[4] != 2 or h[5] != 1:
+                return []
+            phoff, = struct.unpack_from("<Q", h, 32)
+            phentsize, phnum = struct.unpack_from("<HH", h, 54)
+            f.seek(phoff)
+            phdrs = f.read(phentsize * phnum)
+            loads, dyn = [], None
+            for i in range(phnum):
+                p_type, _fl, p_off, p_va, _pa, p_fsz, _msz, _al = struct.unpack_from("<IIQQQQQQ", phdrs, i * phentsize)
+                if p_type == 1:
+                    loads.append((p_va, p_off, p_fsz))
+                elif p_type == 2:
+                    dyn = (p_off, p_fsz)
+            if not dyn:
+                return []
+            f.seek(dyn[0])
+            data = f.read(dyn[1])
+            needed, strtab = [], None
+            for off in range(0, len(data) - 15, 16):
+                tag, val = struct.unpack_from("<qQ", data, off)
+                if tag == 0:
+                    break
+                if tag == 1:
+                    needed.append(val)
+                elif tag == 5:
+                    strtab = val
+            if strtab is None:
+                return []
+            soff = next((o + (strtab - va) for va, o, fs in loads if va <= strtab < va + fs), None)
+            if soff is None:
+                return []
+            out = []
+            for n in needed:
+                f.seek(soff + n)
+                s = b""
+                while True:
+                    c = f.read(64)
+                    if not c:
+                        break
+                    s += c
+                    if b"\0" in c:
+                        break
+                out.append(s.split(b"\0")[0].decode("ascii", "replace"))
+            return out
+    except OSError:
+        return []
+
+
+def soname_provide(so):
+    m = re.match(r"^(.+\.so)\.(.+)$", so)
+    return "%s=%s-64" % (m.group(1), m.group(2)) if m else None
+
+
+def ld_map():
+    rc, out = run([LDCONFIG, "-p"])
+    m = {}
+    for l in out.splitlines():
+        mm = re.match(r"\s*(\S+) \(.*\) => (\S+)", l)
+        if mm:
+            m.setdefault(mm.group(1), mm.group(2))
+    return m
+
+
+def owners(paths):
+    res = {}
+    paths = list(paths)
+    for i in range(0, len(paths), 200):
+        rc, out = pac("-Qo", *paths[i:i + 200])
+        for l in out.splitlines():
+            mm = re.match(r"(.+) is owned by (\S+) (\S+)$", l.strip())
+            if mm:
+                res[mm.group(1)] = mm.group(2)
+    return res
+
+
+def held_needs(inst):
+    """{owner package: {soname: [consumer packages]}} for every soname a root package's ELF files need, minus roots' own libs"""
+    roots = root_packages(inst)
+    consumers = {}  # soname -> set(root pkgs)
+    for r in sorted(roots):
+        rc, out = pac("-Qlq", r)
+        for p in out.split():
+            if p.endswith("/") or not (("/bin/" in p) or (".so" in p) or p.startswith("/opt/")):
+                continue
+            fp = ROOT + p
+            if os.path.isfile(fp) and not os.path.islink(fp):
+                for so in elf_needed(fp):
+                    consumers.setdefault(so, set()).add(r)
+    for pat in guard_conf()["elf-dir"]:
+        for d in glob.glob(ROOT + pat):
+            for dp, _dn, fns in os.walk(d):
+                for fn in fns:
+                    fp = os.path.join(dp, fn)
+                    if os.path.isfile(fp) and not os.path.islink(fp):
+                        for so in elf_needed(fp):
+                            consumers.setdefault(so, set()).add("(local build %s)" % pat)
+    lm = ld_map()
+    paths = {so: lm[so] for so in consumers if so in lm}
+    own = owners(paths.values())
+    res = {}
+    for so, p in paths.items():
+        o = own.get(p)
+        if o and o not in roots:
+            res.setdefault(o, {})[so] = sorted(consumers[so])
+    return res
+
+
+def parse_si(text):
+    d = {}
+    for blk in text.split("\n\n"):
+        m = re.search(r"^Name\s*:\s*(\S+)", blk, re.M)
+        if not m:
+            continue
+        pv = re.search(r"^Provides\s*:\s*(.*(?:\n\s+.*)*)", blk, re.M)
+        ver = re.search(r"^Version\s*:\s*(\S+)", blk, re.M)
+        d.setdefault(m.group(1), {"provides": set((pv.group(1).split() if pv else [])) - {"None"},
+                                  "version": ver.group(1) if ver else "?"})
+    return d
+
+
+def check_sonames(targets, inst):
+    """-> (violations, unknown). violations: [(pkg, soname, consumers)]"""
+    allow = guard_conf()["soname-allow"]
+    needs = held_needs(inst)
+    hit = {t: needs[t] for t in targets if t in needs}
+    if not hit:
+        return [], []
+    rc, out = pac("-Si", *hit)
+    new = parse_si(out)
+    rc, out = pac("-Qi", *hit)
+    old = parse_si(out)
+    viol, unk = [], []
+    for t, sos in sorted(hit.items()):
+        for so, who in sorted(sos.items()):
+            if any(a.split()[0] == t and (len(a.split()) == 1 or a.split()[1] == so) for a in allow):
+                continue
+            prov = soname_provide(so)
+            if t not in new:
+                unk.append((t, so, who, "not in the sync database"))
+            elif prov is None:
+                continue
+            elif prov in new[t]["provides"]:
+                continue
+            elif prov in old.get(t, {}).get("provides", set()):
+                viol.append((t, so, who))
+            else:
+                unk.append((t, so, who, "package declares no soname provides"))
+    return viol, unk
+
+
+def cmd_hook():
+    targets = [l.strip() for l in sys.stdin if l.strip()]
+    try:
+        inst = installed()
+        viol, unk = check_sonames([t for t in targets if t in inst], inst)
+    except Exception as e:  # a guard bug must not wedge updates: say so, let it through
+        print("m5pro-update-guard: could not check (%s); not blocking" % e, file=sys.stderr)
+        return 0
+    for t, so, who, why in unk:
+        print("m5pro-update-guard: WARN %s: cannot confirm %s (%s); needed by %s" % (t, so, why, ", ".join(who)), file=sys.stderr)
+    if not viol:
+        return 0
+    print("\nm5pro-update-guard: REFUSING this upgrade. It would drop a library a held program links:", file=sys.stderr)
+    for t, so, who in viol:
+        print("  %-24s no longer provides %-28s needed by %s" % (t, so, ", ".join(who)), file=sys.stderr)
+    print("Nothing was installed. Either hold the package (add it to IgnorePkg and holds.conf `hold`), or rebuild the held\n"
+          "program first. To let this one through on purpose: add `soname-allow PKG [SONAME]` to %s/guard.conf.\n"
+          % CONF_DIR, file=sys.stderr)
+    return 1
+
+
+# ------------------------------------------------------------------------------------------------ customizations
+def policies():
+    """[(policy, arg, pattern)] from custom-paths.conf: `restore|report|json-ids|keep-lines REGEX -- PATH`"""
+    out = []
+    for l in read_lines(os.path.join(CONF_DIR, "custom-paths.conf")):
+        l = l.split("#", 1)[0].strip()
+        if not l:
+            continue
+        if " -- " in l:
+            head, path = l.split(" -- ", 1)
+        else:
+            head, path = l.split(None, 1)[0], l.split(None, 1)[1]
+        parts = head.split(None, 1)
+        out.append((parts[0], parts[1] if len(parts) > 1 else "", path.strip()))
+    return out
+
+
+def expand(pattern):
+    p = pattern.replace("~", home(), 1) if pattern.startswith("~") else pattern
+    files = []
+    for m in sorted(glob.glob(p)):
+        if os.path.isdir(m) and not os.path.islink(m):
+            for dp, dn, fns in os.walk(m):
+                dn[:] = sorted(d for d in dn if d not in (".git", "__pycache__", "node_modules"))
+                files += [os.path.join(dp, f) for f in sorted(fns)]
+        else:
+            files.append(m)
+    return files
+
+
+def sha(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for c in iter(lambda: f.read(1 << 20), b""):
+            h.update(c)
+    return h.hexdigest()
+
+
+def take_snapshot(dest):
+    man = {}
+    for pol, arg, pat in policies():
+        for f in expand(pat):
+            if os.path.islink(f) or not os.path.isfile(f):
+                continue
+            if os.path.getsize(f) > MAX_COPY:
+                man[f] = {"sha": sha(f), "policy": pol, "arg": arg, "copy": False}
+                continue
+            rel = f.lstrip("/")
+            os.makedirs(os.path.dirname(os.path.join(dest, "files", rel)), exist_ok=True)
+            shutil.copy2(f, os.path.join(dest, "files", rel))
+            man[f] = {"sha": sha(f), "policy": pol, "arg": arg, "copy": True, "mode": os.stat(f).st_mode & 0o7777}
+    with open(os.path.join(dest, "manifest.json"), "w") as fh:
+        json.dump({"created": time.time(), "consumed": False, "files": man}, fh, indent=1)
+    return man
+
+
+def new_snap(kind):
+    d = os.path.join(state_dir(), kind, time.strftime("%Y%m%d-%H%M%S"))
+    n = 0
+    while os.path.exists(d):
+        n += 1
+        d = d.rsplit("-x", 1)[0] + "-x%d" % n
+    os.makedirs(d)
+    take_snapshot(d)
+    link = os.path.join(state_dir(), "latest-" + kind)
+    try:
+        os.remove(link)
+    except OSError:
+        pass
+    os.symlink(d, link)
+    old = sorted(os.listdir(os.path.join(state_dir(), kind)))
+    for o in old[:-6]:
+        shutil.rmtree(os.path.join(state_dir(), kind, o), ignore_errors=True)
+    return d
+
+
+def load_snap(kind):
+    link = os.path.join(state_dir(), "latest-" + kind)
+    if not os.path.islink(link):
+        return None, None
+    d = os.readlink(link)
+    try:
+        with open(os.path.join(d, "manifest.json")) as f:
+            return d, json.load(f)
+    except (OSError, ValueError):
+        return None, None
+
+
+def cmd_snapshot_pre():
+    d, m = load_snap("pre")
+    if d and not m["consumed"] and time.time() - m["created"] < REUSE_SECONDS:
+        print("m5pro-update-guard: baseline reused (%s)" % os.path.basename(d))
+        return 0
+    d = new_snap("pre")
+    print("m5pro-update-guard: baseline taken (%s)" % os.path.basename(d))
+    return 0
+
+
+def cmd_bless():
+    d = new_snap("golden")
+    print("m5pro-update-guard: blessed %s" % d)
+    return 0
+
+
+# json-ids ----------------------------------------------------------------------------------------
+def is_custom(o):
+    return isinstance(o, dict) and isinstance(o.get("id"), str) and not o["id"].startswith("omarchy.")
+
+
+def walk_arrays(node, path=()):
+    if isinstance(node, list):
+        yield path, node
+        for i, v in enumerate(node):
+            yield from walk_arrays(v, path + (i,))
+    elif isinstance(node, dict):
+        for k, v in node.items():
+            yield from walk_arrays(v, path + (k,))
+
+
+def get_path(doc, path):
+    for k in path:
+        try:
+            doc = doc[k]
+        except (KeyError, IndexError, TypeError):
+            return None
+    return doc
+
+
+def merge_ids(base, cur):
+    """re-insert custom {"id": ...} entries of `base` arrays that vanished from the same array in `cur`. -> (doc, [ids])"""
+    restored = []
+    for path, barr in walk_arrays(base):
+        want = [(i, e) for i, e in enumerate(barr) if is_custom(e)]
+        if not want:
+            continue
+        carr = get_path(cur, path)
+        if not isinstance(carr, list):
+            continue  # the whole container moved or went away: report only
+        have = {e["id"] for e in carr if isinstance(e, dict) and "id" in e}
+        for i, e in want:
+            if e["id"] in have:
+                continue
+            prev = next((barr[j]["id"] for j in range(i - 1, -1, -1) if isinstance(barr[j], dict) and "id" in barr[j]
+                         and barr[j]["id"] in have | {x["id"] for x in carr if isinstance(x, dict) and "id" in x}), None)
+            idx = len(carr)
+            if prev is not None:
+                idx = 1 + next(k for k, x in enumerate(carr) if isinstance(x, dict) and x.get("id") == prev)
+            carr.insert(idx, e)
+            restored.append(e["id"])
+    return cur, restored
+
+
+def write_atomic(path, data, mode=None):
+    tmp = path + ".m5pro-new"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    if mode is not None:
+        os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def verify_against(snapdir, man, apply):
+    """-> list of (level, path, text) level in OK CHANGED REAPPLIED MISSING WARN"""
+    res = []
+    done_json = set()
+    for f, ent in sorted(man["files"].items()):
+        pol, arg = ent["policy"], ent["arg"]
+        exists = os.path.isfile(f)
+        now = sha(f) if exists else None
+        if now == ent["sha"]:
+            continue
+        copy = os.path.join(snapdir, "files", f.lstrip("/"))
+        have_copy = ent.get("copy") and os.path.exists(copy)
+        if pol == "restore" and have_copy:
+            if apply:
+                if exists:
+                    shutil.copy2(f, f + ".omarchy-new")
+                os.makedirs(os.path.dirname(f), exist_ok=True)
+                shutil.copy2(copy, f)
+                res.append(("REAPPLIED", f, "%s; Omarchy's version kept as %s.omarchy-new" % ("was replaced" if exists else "was deleted", os.path.basename(f)) if exists else "was deleted"))
+            else:
+                res.append(("MISSING" if not exists else "CHANGED", f, "would be put back (policy restore)"))
+        elif pol == "json-ids" and have_copy and exists:
+            try:
+                base = json.load(open(copy))
+                cur = json.load(open(f))
+            except ValueError:
+                res.append(("WARN", f, "not plain JSON; left alone"))
+                continue
+            merged, ids = merge_ids(base, cur)
+            if not ids:
+                res.append(("OK", f, "changed by the update, every custom entry still present"))
+            elif apply:
+                shutil.copy2(f, f + ".omarchy-new")
+                write_atomic(f, (json.dumps(merged, indent=2) + "\n").encode(), os.stat(f).st_mode & 0o7777)
+                res.append(("REAPPLIED", f, "re-added entries: " + ", ".join(ids) + "; Omarchy's version kept as .omarchy-new"))
+            else:
+                res.append(("CHANGED", f, "would re-add entries: " + ", ".join(ids)))
+        elif pol == "keep-lines" and have_copy and exists:
+            rx = re.compile(arg)
+            cur = open(f, errors="replace").read()
+            curset = set(cur.splitlines())
+            lost = [l for l in open(copy, errors="replace").read().splitlines() if rx.search(l) and l not in curset]
+            if not lost:
+                res.append(("OK", f, "changed by the update, every custom line still present"))
+            elif apply:
+                shutil.copy2(f, f + ".omarchy-new")
+                add = "\n-- m5pro: re-applied after an Omarchy update (single lines only; see %s.omarchy-new)\n%s\n" % (os.path.basename(f), "\n".join(lost))
+                write_atomic(f, (cur.rstrip("\n") + "\n" + add).encode(), os.stat(f).st_mode & 0o7777)
+                res.append(("REAPPLIED", f, "re-added %d line(s): %s" % (len(lost), lost[0].strip()[:60])))
+            else:
+                res.append(("CHANGED", f, "would re-add %d line(s)" % len(lost)))
+        elif not exists:
+            res.append(("MISSING", f, "deleted by the update (policy %s: not restorable automatically)" % pol))
+        else:
+            res.append(("CHANGED", f, "differs from before the update (policy %s: report only)" % pol))
+    return res
+
+
+def format_report(res, title):
+    c = {}
+    for lv, _p, _t in res:
+        c[lv] = c.get(lv, 0) + 1
+    lines = ["", "== %s" % title]
+    for lv in ("MISSING", "CHANGED", "WARN", "REAPPLIED", "OK"):
+        for l, p, t in res:
+            if l == lv:
+                lines.append("  %-9s %s  %s" % (lv, p.replace(home(), "~"), t))
+    if not res:
+        lines.append("  every customization is exactly as before the update")
+    bad = c.get("MISSING", 0) + c.get("CHANGED", 0) + c.get("WARN", 0)
+    lines.append("  result: %s" % ("; ".join("%d %s" % (v, k.lower()) for k, v in sorted(c.items())) or "nothing changed")
+                 + ("  <- READ THE LINES ABOVE" if bad else ""))
+    return "\n".join(lines) + "\n"
+
+
+def cmd_verify(apply, quiet=False):
+    d, m = load_snap("pre")
+    src, kind = "baseline taken before this update", "pre"
+    if not d or m["consumed"]:
+        d, m = load_snap("golden")
+        src, kind = "last blessed state", "golden"
+    if not d:
+        print("m5pro-update-guard: no baseline (run `m5pro-update-guard bless` once); nothing checked")
+        return 0
+    if apply and kind != "pre":
+        print("m5pro-update-guard: no baseline from before this update; reporting only, changing nothing")
+        apply = False
+    res = verify_against(d, m, apply)
+    rep = format_report(res, "m5pro customization check (%s, %s)" % ("applied" if apply else "dry run", src))
+    print(rep, end="")
+    os.makedirs(state_dir(), exist_ok=True)
+    with open(os.path.join(state_dir(), "last-report.txt"), "w") as f:
+        f.write(rep)
+    if apply and kind == "pre":
+        m["consumed"] = True
+        with open(os.path.join(d, "manifest.json"), "w") as f:
+            json.dump(m, f, indent=1)
+        if not any(l in ("MISSING", "CHANGED", "WARN") for l, _p, _t in res):
+            new_snap("golden")
+    if apply and not quiet and any(l == "REAPPLIED" and "/.config/omarchy/" in p for l, p, _t in res) and shutil.which("omarchy-restart-shell"):
+        print("m5pro-update-guard: restarting the shell so the re-applied plugins load")
+        run(["omarchy-restart-shell"])
+    if apply and not quiet and any(l == "REAPPLIED" for l, _p, _t in res) and shutil.which("notify-send"):
+        run(["notify-send", "m5pro", "Omarchy update: customizations re-applied (see the update window)"])
+    return 0
+
+
+# ------------------------------------------------------------------------------------------------ plan (dry run)
+def cmd_plan(as_json):
+    out = {"upgrades": [], "held_newer": [], "soname": [], "orphans": [], "custom": []}
+    inst = installed()
+    ign = ignore_words()
+    hold = holds_conf().get("hold", [])
+    rc, qu = pac("-Qu")
+    ups = []
+    for l in qu.splitlines():
+        mm = re.match(r"(\S+) (\S+) -> (\S+)(.*)", l)
+        if mm:
+            held = "[ignored]" in mm.group(4) or any(fnmatch.fnmatch(mm.group(1), p) for p in ign + hold)
+            (out["held_newer"] if held else ups).append(mm.group(1))
+            out["upgrades"].append({"pkg": mm.group(1), "from": mm.group(2), "to": mm.group(3), "held": held})
+    try:
+        viol, unk = check_sonames(ups, inst)
+        out["soname"] = [{"pkg": t, "soname": so, "needed_by": who} for t, so, who in viol]
+    except Exception as e:
+        out["soname_error"] = str(e)
+    rc, orph = pac("-Qtdq")
+    keep = set(holds_conf().get("protect", [])) | set(guard_conf()["keep-pkg"]) | {l.split()[0] for l in read_lines(os.path.join(CONF_DIR, "keep-pkgs.txt")) if l.strip() and not l.startswith("#")}
+    for o in orph.split():
+        out["orphans"].append({"pkg": o, "keep": o in keep})
+    d, m = load_snap("golden")
+    if d:
+        out["custom"] = [{"level": l, "path": p, "text": t} for l, p, t in verify_against(d, m, False)]
+        out["custom_baseline"] = os.path.basename(d)
+    else:
+        out["custom_baseline"] = None
+    if as_json:
+        print(json.dumps(out, indent=1))
+    else:
+        print("== m5pro update plan (read-only)")
+        print("  %d upgrade(s) pending, %d skipped by holds" % (len(ups), len(out["held_newer"])))
+        for s in out["soname"]:
+            print("  FAIL soname  %s drops %s needed by %s" % (s["pkg"], s["soname"], ", ".join(s["needed_by"])))
+        if not out["soname"]:
+            print("  OK   no pending upgrade drops a soname a held program links")
+        for o in out["orphans"]:
+            if o["keep"]:
+                print("  FAIL orphan  %s is installed as a dependency only and would be REMOVED by the update; it is on the keep list: sudo pacman -D --asexplicit %s" % (o["pkg"], o["pkg"]))
+            else:
+                print("  WARN orphan  %s would be removed by the update's orphan step" % o["pkg"])
+        if not out["orphans"]:
+            print("  OK   no orphans for the update to remove")
+        if out["custom_baseline"]:
+            for c in out["custom"]:
+                print("  %-5s custom   %s  %s" % (c["level"], c["path"].replace(home(), "~"), c["text"]))
+            if not out["custom"]:
+                print("  OK   customizations match the blessed baseline (%s)" % out["custom_baseline"])
+        else:
+            print("  WARN custom   no blessed baseline yet: run `m5pro-update-guard bless`")
+    return 1 if (out["soname"] or any(o["keep"] for o in out["orphans"])) else 0
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    c = argv[0]
+    if c == "hook":
+        return cmd_hook()
+    if c == "snapshot-pre":
+        return cmd_snapshot_pre()
+    if c == "verify":
+        return cmd_verify("--apply" in argv)
+    if c == "bless":
+        return cmd_bless()
+    if c == "plan":
+        return cmd_plan("--json" in argv)
+    print("unknown command", c, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

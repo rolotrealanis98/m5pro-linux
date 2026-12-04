@@ -1,0 +1,11 @@
+ray_query dEQP-VK.ray_query.*
+acceleration_structures dEQP-VK.ray_tracing_pipeline.acceleration_structures.*
+ray_tracing_pipeline dEQP-VK.ray_tracing_pipeline.* ^dEQP-VK\.ray_tracing_pipeline\.acceleration_structures\.
+mesh_shader @/home/rolo/vkcts/lists-hwrq6/mesh_shader.txt
+clipping @/home/rolo/vkcts/lists-hwrq6/clipping.txt
+descriptor_buffer @/home/rolo/vkcts/lists-hwrq6/descriptor_buffer.txt
+api_s20 @/home/rolo/vkcts/lists-hwrq6/api_s20.txt
+pipeline_s100 @/home/rolo/vkcts/lists-hwrq6/pipeline_s100.txt
+sync_s10 @/home/rolo/vkcts/lists-hwrq6/sync_s10.txt
+sync2_s20 @/home/rolo/vkcts/lists-hwrq6/sync2_s20.txt
+robustness_s10 @/home/rolo/vkcts/lists-hwrq6/robustness_s10.txt

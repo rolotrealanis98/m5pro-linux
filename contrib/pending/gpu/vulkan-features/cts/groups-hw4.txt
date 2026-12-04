@@ -1,0 +1,4 @@
+ray_query dEQP-VK.ray_query.*
+acceleration_structures dEQP-VK.ray_tracing_pipeline.acceleration_structures.*
+ray_tracing_pipeline dEQP-VK.ray_tracing_pipeline.* ^dEQP-VK\.ray_tracing_pipeline\.acceleration_structures\.
+mesh_cull dEQP-VK.mesh_shader.ext.*cull_distance*

@@ -19,6 +19,10 @@ log() { echo "m5-pstore-collect: $*"; }
 
 mountpoint -q "$P" || mount -t pstore pstore "$P" 2>/dev/null || { log "cannot mount $P"; exit 0; }
 mountpoint -q /boot || mount /dev/nvme0n1p4 /boot || { log "ESP not mounted, records left in $P"; exit 0; }
+# The ESP is mounted read-only (fstab ro + automount since the 2026-11-23 silent boot): write with it rw, then
+# put it back. Without this the records stay in $P and the next crash overwrites them.
+rw=0; if mount -o remount,rw /boot 2>/dev/null; then rw=1; else log "ESP not writable, records left in $P"; exit 0; fi
+trap '[ "$rw" = 1 ] && sync && mount -o remount,ro /boot' EXIT
 
 now=$(date +%Y%m%d-%H%M%S)
 bid=$(cut -c1-8 /proc/sys/kernel/random/boot_id 2>/dev/null)

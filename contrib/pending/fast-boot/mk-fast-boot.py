@@ -19,12 +19,12 @@ R = pathlib.Path(os.environ.get("M5", "/Volumes/m5pro")) / "bench/pr-verify"
 K = R / os.environ.get("KBUILD", "kbuild-ane2293")
 TOOL = H / "Documents/GitHub/m5pro/m5pro-linux-re/tooling/loop-safety/mk-daily.py"
 sha = lambda b: hashlib.sha256(b).hexdigest()
-# FASTBOOT_PROFILE=polish (round 2): the silent aura without the USB proxy window (fastboot-silent-nh), initramfs v5 (init output
+# FASTBOOT_PROFILE=polish (round 2): the silent aura without the USB proxy window (fastboot-silent-nh), initramfs v6 (v5 + a self-revert that writes the ESP; init output
 # fully silent under `quiet`, self-revert unit Type=exec) and the polished bootargs. Default profile "quiet" is round 1.
 POLISH = os.environ.get("FASTBOOT_PROFILE") == "polish"
 LOADER = pathlib.Path(os.environ.get("FASTBOOT_M1N1", "/Volumes/m5pro/out/aura/fastboot-silent-nh/aura.bin" if POLISH
                                      else "/Volumes/m5pro/out/aura/aura-j716s-camera1-nohostwait.bin"))
-IR = pathlib.Path(os.environ.get("FASTBOOT_IR", "/Volumes/m5pro/bench/fast-boot/initramfs-ftab-wdt2-fsck-v5.cpio.gz" if POLISH
+IR = pathlib.Path(os.environ.get("FASTBOOT_IR", "/Volumes/m5pro/bench/fast-boot/initramfs-ftab-wdt2-fsck-v6.cpio.gz" if POLISH
                                  else "/Volumes/m5pro/bench/fast-boot/initramfs-ftab-wdt2-fsck-v4q.cpio.gz"))
 img = LOADER.read_bytes()
 assert img[-8:] == b"STACKBOT" and len(img) % 0x10000 == 0, f"{LOADER} is not a plain stage 2 image"

@@ -1,0 +1,18 @@
+ADT devices: 661
+pwrstate (not no-ps): 301
+described in the base tree: 129
+generated (disabled): 144
+new PMGR blocks: 0x2388300000
+unresolved parent ids: [22, 45, 47, 49, 50, 53, 87, 99, 105, 111, 127, 138, 151, 163, 176, 221, 227, 234, 272, 275, 278, 279, 280, 291, 292, 293, 299, 300, 314, 325, 343, 345, 346, 347, 351, 352, 363, 377, 379, 381, 383, 386, 393, 397, 409, 421, 433, 445, 446, 447, 448, 449, 457, 458, 459, 460, 461, 469, 470, 471, 472, 473, 481, 482, 483, 484, 485, 496, 498, 531, 534, 540, 609]
+
+ 360  no-ps (clock or virtual)
+  86  keep: ADT critical
+  69  described
+  60  described (disabled)
+  29  off at handover: nothing to gate
+  21  skip: CPU complex (cores and their CPMs belong to the CPUs)
+  12  review: coprocessor or firmware block
+  11  candidate: I/O block without a Linux user
+   7  skip: SMC-owned I2C master
+   4  candidate: other block without a Linux user
+   2  review: fabric, memory or bus

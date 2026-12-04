@@ -1,0 +1,131 @@
+From 022673b3e8f06e79ed0166c07ec08bcf6bdd04c5 Mon Sep 17 00:00:00 2001
+From: rolotrealanis98 <122947376+rolotrealanis98@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 06:33:15 -0500
+Subject: [PATCH] wifi: apple: centauri: t6050: optional join retry and probe
+ timeout for the first-association failure
+
+A join right after a boot or wake often ends with firmware status 352
+(BadRfConditionsProbe) about 550 ms after the connect command, i.e. after two
+260 ms probe waits, and succeeds on the next attempt seconds later.
+
+Add two module parameters, both defaulting to the old behaviour: join_probe_ms
+(the first of the five timeouts in TLV 63763, 260) and join_retries (repeat the
+same connect command, up to three times, when the firmware failed it at the
+probe step, statuses 305 and 352).
+---
+ .../apple/centauri/t6050/centauri_wifi.c      | 76 +++++++++++++++----
+ 1 file changed, 61 insertions(+), 15 deletions(-)
+
+diff --git a/drivers/net/wireless/apple/centauri/t6050/centauri_wifi.c b/drivers/net/wireless/apple/centauri/t6050/centauri_wifi.c
+index b8e89b9842f4..84645c8ee8bb 100644
+--- a/drivers/net/wireless/apple/centauri/t6050/centauri_wifi.c
++++ b/drivers/net/wireless/apple/centauri/t6050/centauri_wifi.c
+@@ -43,6 +43,23 @@ module_param(host_setup, bool, 0644);
+ MODULE_PARM_DESC(host_setup,
+ 		 "Before a join, tell the firmware the host is awake (command 6) and apply the reference TX defaults (commands 43 and 52); 1 = on (default)");
+ 
++/*
++ * Join tuning for the first-association failure (firmware status 352,
++ * BadRfConditionsProbe: no probe response within the first timeout of
++ * TLV 63763, seen after a boot or wake). Both default to the behaviour
++ * before this change; root can set them at run time through
++ * /sys/module/apple_centauri_t6050/parameters/ (or on the command line).
++ */
++static unsigned int join_probe_ms = 260;
++module_param(join_probe_ms, uint, 0644);
++MODULE_PARM_DESC(join_probe_ms,
++		 "First join timeout the firmware gets (TLV 63763, word 0), in ms; 260 = macOS value (default)");
++
++static unsigned int join_retries;
++module_param(join_retries, uint, 0644);
++MODULE_PARM_DESC(join_retries,
++		 "Repeat a join that failed with a probe-step status (305, 352) up to this many times (at most 3) before telling cfg80211; 0 = off (default)");
++
+ /*
+  * ACI probe (AirDrop research, contrib/omarchy-mac/airdrop): a root-only
+  * debugfs file that sends one firmware command on interface 1 (AWDL) or
+@@ -1684,8 +1701,9 @@ static int wifi_connect(struct wiphy *wiphy, struct net_device *netdev,
+ 	static const u8 join_mode = 5;
+ 	/* TLV 316: no security roaming groups. */
+ 	static const u8 roaming;
+-	static const __le32 connection_timeouts[] = {
+-		cpu_to_le32(260),   cpu_to_le32(6000), cpu_to_le32(2000),
++	const __le32 connection_timeouts[] = {
++		cpu_to_le32(clamp(join_probe_ms, 100U, 5000U)),
++		cpu_to_le32(6000), cpu_to_le32(2000),
+ 		cpu_to_le32(15000), cpu_to_le32(300),
+ 	};
+ 	struct centauri_t6050_wifi *wifi =
+@@ -2060,6 +2078,7 @@ static void connect_worker(struct work_struct *work)
+ 		container_of(work, struct centauri_t6050_wifi, connect_work);
+ 	unsigned long deadline;
+ 	u16 slot, status;
++	unsigned int attempt;
+ 	int ret, timeout = -1;
+ 
+ 	mutex_lock(&wifi->lock);
+@@ -2069,21 +2088,48 @@ static void connect_worker(struct work_struct *work)
+ 		return;
+ 	}
+ 	host_setup_commands(wifi);
+-	slot = wifi->command_head;
+-	ret = command(wifi, 131072, wifi->connect_payload, wifi->connect_size);
+-	memzero_explicit(wifi->connect_payload, sizeof(wifi->connect_payload));
+-	deadline = jiffies + msecs_to_jiffies(15000);
+-	while (!ret && !wifi->connect_event &&
+-	       !READ_ONCE(wifi->connect_abort) && !READ_ONCE(wifi->stopping) &&
+-	       time_before(jiffies, deadline)) {
+-		drain(wifi);
++	for (attempt = 0;; attempt++) {
++		slot = wifi->command_head;
++		ret = command(wifi, 131072, wifi->connect_payload,
++			      wifi->connect_size);
++		deadline = jiffies + msecs_to_jiffies(15000);
++		while (!ret && !wifi->connect_event &&
++		       !READ_ONCE(wifi->connect_abort) &&
++		       !READ_ONCE(wifi->stopping) &&
++		       time_before(jiffies, deadline)) {
++			drain(wifi);
+ 
+-		if (wifi->disconnect_event)
+-			ret = -ENOTCONN;
+-		if (readl(wifi->a.bar + 8) != 2)
+-			ret = -EIO;
+-		usleep_range(1000, 2000);
++			if (wifi->disconnect_event)
++				ret = -ENOTCONN;
++			if (readl(wifi->a.bar + 8) != 2)
++				ret = -EIO;
++			usleep_range(1000, 2000);
++		}
++		/*
++		 * A join that failed at the probe step gets no answer from the
++		 * AP within the firmware's first timeout, typically on the first
++		 * channel change after the PHYs were woken. Try the same
++		 * connect command again (the payload is kept until here).
++		 */
++		if (ret || !wifi->connect_event || !wifi->connect_status ||
++		    attempt >= min(join_retries, 3U) ||
++		    (wifi->connect_status != JOIN_TIMEOUT_PROBE &&
++		     wifi->connect_status != JOIN_BAD_RF_PROBE) ||
++		    READ_ONCE(wifi->connect_abort) || READ_ONCE(wifi->stopping))
++			break;
++		dev_info(&wifi->control->pdev->dev,
++			 "Wi-Fi connect to %pM: firmware status %u at the probe step, repeating the join (%u of %u)\n",
++			 wifi->bssid, wifi->connect_status, attempt + 1,
++			 min(join_retries, 3U));
++		if (command_payload_consumed(wifi, slot))
++			memzero_explicit(wifi->a.window + TX_BUFFER +
++						 slot * BUFFER_SIZE,
++					 BUFFER_SIZE);
++		wifi->connect_status = 0;
++		wifi->connect_event = wifi->disconnect_event = false;
++		msleep(100);
+ 	}
++	memzero_explicit(wifi->connect_payload, sizeof(wifi->connect_payload));
+ 	if (READ_ONCE(wifi->connect_abort) || READ_ONCE(wifi->stopping))
+ 		ret = -ECANCELED;
+ 	else if (!ret && !wifi->connect_event)
+-- 
+2.56.0
+

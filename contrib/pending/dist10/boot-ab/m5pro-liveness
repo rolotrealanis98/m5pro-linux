@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""m5pro-liveness: reset a MacBook whose kernel and PID 1 are alive but whose userspace is dead (a partial hang).
+
+Why it exists: systemd feeds the Apple SoC watchdog (RuntimeWatchdogSec=60) from PID 1's event loop, so a wedged filesystem, a stuck
+NVMe queue or a deadlocked kernel subsystem that blocks everything except PID 1 is never reset. This daemon runs probes that need the
+parts that wedge, and only while they all answer does it send WATCHDOG=1 to systemd. Two layers:
+  1. self-decision: after FAIL_SECONDS of a failing probe it dumps evidence (sysrq w/l into the kernel log, which journald, m5-crashlog ship
+     and netconsole carry away), writes PMU boot_stage 0x35 and /var/lib/m5-crashlog/liveness-last.json, then ACTION=panic (sysrq c: the
+     panic restart is counted by iBoot, so stage 1 treats it as a failed boot and its A/B fallback applies) or ACTION=reboot.
+  2. backstop: systemd's WatchdogSec= kills this process if even the decision cannot run (blocked in D state) and FailureAction=reboot-force.
+Probes (conf /etc/m5pro/liveness.conf, KEY=value): io (write+fsync a file on the root, 30 s), systemd (systemctl is-system-running answers
+in 20 s), dstate (>= DSTATE_TASKS tasks continuously in uninterruptible sleep), compositor (Hyprland socket answers; default OFF).
+Safe by default: ACTION=log (dry run) until the owner sets ACTION=panic; grace after boot; never acts twice within MIN_GAP seconds
+(no reset loops); /run/m5pro-liveness.pause suspends it (touch it around long maintenance).
+  m5pro-liveness run [--dry-run]     daemon (Type=notify)
+  m5pro-liveness once                run every probe once, print timings, change nothing
+  m5pro-liveness simulate PROBE      force PROBE to fail (tests/attended): follows the real decision path with ACTION from the conf
+"""
+import json, os, socket, subprocess, sys, threading, time
+
+ROOT = os.environ.get("M5LV_ROOT", "")
+CONF = os.environ.get("M5LV_CONF", ROOT + "/etc/m5pro/liveness.conf")
+DEF = {"ACTION": "log", "INTERVAL": "10", "FAIL_SECONDS": "120", "GRACE": "300", "MIN_GAP": "900", "IO_PROBE": "1", "SYSTEMD_PROBE": "1",
+       "DSTATE_PROBE": "1", "DSTATE_TASKS": "3", "DSTATE_SECONDS": "120", "COMPOSITOR_PROBE": "0", "COMPOSITOR_SECONDS": "180",
+       "PROBE_DIR": "/var/lib/m5pro-liveness", "STATE": "/var/lib/m5-crashlog", "PAUSE_FILE": "/run/m5pro-liveness.pause"}
+
+
+def conf():
+    c = dict(DEF)
+    try:
+        for l in open(CONF):
+            l = l.split("#", 1)[0].strip()
+            if "=" in l:
+                k, v = l.split("=", 1)
+                c[k.strip()] = v.strip().strip('"')
+    except OSError:
+        pass
+    return c
+
+
+def notify(msg):
+    a = os.environ.get("NOTIFY_SOCKET")
+    if not a:
+        return
+    if a[0] == "@":
+        a = "\0" + a[1:]
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        s.sendto(msg.encode(), a)
+        s.close()
+    except OSError:
+        pass
+
+
+def with_timeout(fn, secs):
+    """run fn in a thread; (True, value) or (False, 'timeout'). A probe blocked in D state leaves its thread behind: that is the signal."""
+    res = []
+
+    def body():
+        try:
+            res.append((True, fn()))
+        except Exception as e:  # an error is an answer: fail fast instead of waiting out the timeout
+            res.append((False, "%s: %s" % (type(e).__name__, e)))
+    t = threading.Thread(target=body, daemon=True)
+    t.start()
+    t.join(secs)
+    return res[0] if res else (False, "no answer in %d s" % secs)
+
+
+def probe_io(c):
+    def f():
+        d = ROOT + c["PROBE_DIR"]
+        os.makedirs(d, exist_ok=True)
+        p = os.path.join(d, "probe")
+        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, os.urandom(4096))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return True
+    return with_timeout(f, 30)
+
+
+def probe_systemd(c):
+    def f():
+        r = subprocess.run(["systemctl", "is-system-running"], capture_output=True, text=True, timeout=20)
+        return r.stdout.strip() or "?"
+    return with_timeout(f, 25)
+
+
+_dstate_seen = {}
+
+
+def probe_dstate(c):
+    """tasks continuously in D for DSTATE_SECONDS; the count must stay under DSTATE_TASKS"""
+    now = time.monotonic()
+    cur = set()
+    base = ROOT + "/proc"
+    try:
+        pids = [p for p in os.listdir(base) if p.isdigit()]
+    except OSError:
+        return True, 0
+    for p in pids:
+        try:
+            s = open("%s/%s/stat" % (base, p)).read()
+            if s[s.rindex(")") + 2] == "D":
+                st = s[s.rindex(")") + 2:].split()[19]      # starttime: a recycled pid is a different task
+                cur.add((p, st))
+        except (OSError, ValueError, IndexError):
+            continue
+    for k in list(_dstate_seen):
+        if k not in cur:
+            del _dstate_seen[k]
+    for k in cur:
+        _dstate_seen.setdefault(k, now)
+    stuck = [k for k, t0 in _dstate_seen.items() if now - t0 >= float(c["DSTATE_SECONDS"])]
+    return (len(stuck) < int(c["DSTATE_TASKS"])), len(stuck)
+
+
+def probe_compositor(c):
+    def f():
+        import glob
+        socks = glob.glob(ROOT + "/run/user/*/hypr/*/.socket.sock")
+        if not socks:
+            return "no session"
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(10)
+        s.connect(socks[0])
+        s.sendall(b"j/version")
+        data = s.recv(256)
+        s.close()
+        return "ok" if data else "empty"
+    return with_timeout(f, 15)
+
+
+PROBES = [("io", "IO_PROBE", probe_io, "FAIL_SECONDS"), ("systemd", "SYSTEMD_PROBE", probe_systemd, "FAIL_SECONDS"),
+          ("dstate", "DSTATE_PROBE", probe_dstate, "FAIL_SECONDS"), ("compositor", "COMPOSITOR_PROBE", probe_compositor, "COMPOSITOR_SECONDS")]
+
+
+def log(msg):
+    print("m5pro-liveness: " + msg, flush=True)
+    try:
+        with open(ROOT + "/dev/kmsg", "w") as k:
+            k.write("<4>m5pro-liveness: %s\n" % msg)
+    except OSError:
+        pass
+
+
+def evidence(c, check, secs):
+    """best effort, each step bounded; the kernel log carries it off the machine"""
+    for ch in ("w", "l"):
+        with_timeout(lambda ch=ch: open(ROOT + "/proc/sysrq-trigger", "w").write(ch), 5)
+    rec = {"boot_id": open(ROOT + "/proc/sys/kernel/random/boot_id").read().strip() if os.path.exists(ROOT + "/proc/sys/kernel/random/boot_id") else "?",
+           "check": check, "seconds": secs, "action": c["ACTION"], "time": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+    os.makedirs(ROOT + c["STATE"], exist_ok=True)
+    with_timeout(lambda: json.dump(rec, open(ROOT + c["STATE"] + "/liveness-last.json", "w")), 5)
+    return rec
+
+
+def mark_pmu(root=ROOT):
+    """boot_stage 0x35: the PMU nvmem cell m5-stage-mark.sh uses (scratchpad 0xf801)"""
+    try:
+        import glob
+        for d in glob.glob(root + "/sys/bus/nvmem/devices/*"):
+            of = os.path.realpath(d + "/of_node") if os.path.exists(d + "/of_node") else ""
+            if "spmi@28a014000/pmic@e" in of:
+                def w():
+                    with open(d + "/nvmem", "r+b", buffering=0) as f:
+                        f.seek(0xf801)
+                        f.write(b"\x35")
+                with_timeout(w, 5)
+                return
+    except OSError:
+        pass
+
+
+def act(c, check, secs, simulate=False):
+    log("%s failed for %d s: ACTION=%s" % (check, secs, c["ACTION"]))
+    state = ROOT + c["STATE"] + "/liveness-acted"
+    try:
+        if time.time() - os.path.getmtime(state) < float(c["MIN_GAP"]) and not simulate:
+            log("acted %d s ago: not acting again (reset-loop guard); stage 1's fallback owns this"
+                % (time.time() - os.path.getmtime(state)))
+            return "gap"
+    except OSError:
+        pass
+    if c["ACTION"] == "log":
+        log("dry run: would dump evidence and panic; set ACTION=panic in %s to arm" % CONF)
+        return "logged"
+    evidence(c, check, secs)
+    mark_pmu()
+    with_timeout(lambda: open(state, "w").write(str(time.time())), 5)
+    sysrq = ROOT + "/proc/sys/kernel/sysrq"
+    with_timeout(lambda: open(sysrq, "w").write("8"), 3)          # debug/dump class: allows w, l and c; restored by the reboot
+    trig = {"panic": "c", "reboot": "b"}.get(c["ACTION"], "c")
+    with_timeout(lambda: open(ROOT + "/proc/sysrq-trigger", "w").write(trig), 5)
+    return "acted"
+
+
+def run(dry=False, once=False, simulate=None):
+    c = conf()
+    if dry:
+        c["ACTION"] = "log"
+    t_start = time.monotonic()
+    fails = {}
+    notify("READY=1")
+    while True:
+        c = conf() if not dry else c
+        paused = os.path.exists(ROOT + c["PAUSE_FILE"])
+        graced = time.monotonic() - t_start < float(c["GRACE"]) and not simulate
+        healthy = True
+        for name, flag, fn, limit in PROBES:
+            if c.get(flag) != "1" and name != simulate:
+                continue
+            t0 = time.monotonic()
+            ok, val = (False, "simulated") if name == simulate else fn(c)
+            ok = ok and val is not False
+            dt = time.monotonic() - t0
+            if once:
+                print("%-10s %s  %.2fs  %s" % (name, "ok " if ok else "FAIL", dt, val))
+            if ok:
+                fails.pop(name, None)
+                continue
+            fails.setdefault(name, time.monotonic())
+            healthy = False
+            due = simulate == name or time.monotonic() - fails[name] >= float(c[limit])
+            if due and not paused and not graced and not once:
+                r = act(c, name, int(time.monotonic() - fails[name]), simulate=bool(simulate))
+                if simulate:
+                    return r
+        if once:
+            return 0 if healthy else 1
+        # pet systemd only while healthy (or paused/graced: the probes' failure is not yet a decision)
+        # ACTION=log is a dry run: keep petting so the systemd backstop cannot reset the machine either
+        if healthy or paused or graced or c["ACTION"] == "log":
+            notify("WATCHDOG=1")
+        time.sleep(float(c["INTERVAL"]))
+
+
+def main(a):
+    if not a or a[0] in ("-h", "--help"):
+        print(__doc__); return 0
+    if a[0] == "run":
+        return run(dry="--dry-run" in a)
+    if a[0] == "once":
+        return run(once=True)
+    if a[0] == "simulate" and len(a) > 1:
+        r = run(simulate=a[1], once=False)
+        print("simulate:", r); return 0
+    print("unknown command", file=sys.stderr); return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

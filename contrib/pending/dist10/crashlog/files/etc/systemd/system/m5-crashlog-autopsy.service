@@ -1,0 +1,9 @@
+[Unit]
+Description=m5-crashlog: what ended the previous boot (verdict kept in /var/lib/m5-crashlog)
+After=local-fs.target systemd-journal-flush.service
+ConditionPathExists=/proc/device-tree/chosen/m5pro,boot-slot
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/m5-crashlog autopsy --write
+[Install]
+WantedBy=multi-user.target

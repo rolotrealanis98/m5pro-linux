@@ -1,0 +1,4 @@
+clipcontrol @/home/rolo/vkcts/lists-hwrq6/clipcontrol.txt
+fp64 @/home/rolo/vkcts/lists-hwrq6/fp64.txt
+pipeline_s100 @/home/rolo/vkcts/lists-hwrq6/pipeline_s100.txt
+api_s20 @/home/rolo/vkcts/lists-hwrq6/api_s20.txt

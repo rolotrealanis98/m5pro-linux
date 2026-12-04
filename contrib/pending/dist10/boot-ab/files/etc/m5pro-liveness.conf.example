@@ -1,0 +1,10 @@
+# /etc/m5pro/liveness.conf - m5pro-liveness. Shipped values; ACTION=log is a dry run (logs what it would do) until the owner arms it.
+ACTION=log            # log | panic | reboot
+FAIL_SECONDS=120      # a probe must fail this long before a decision
+GRACE=300             # no decisions in the first 5 minutes of a boot
+MIN_GAP=900           # never act twice within 15 minutes
+IO_PROBE=1
+SYSTEMD_PROBE=1
+DSTATE_PROBE=1
+DSTATE_TASKS=3
+COMPOSITOR_PROBE=0    # a frozen desktop with a live kernel: owner decision (a reset loses unsaved work)

@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""m5-crashlog-recv (Studio side): receives m5-crashlog ship streams (TCP, default 6667) and plain netconsole (UDP, default 6666).
+  m5-crashlog-recv serve [--dir DIR] [--tcp 6667] [--udp 6666] [--bind ADDR]
+  m5-crashlog-recv status [--dir DIR]       per boot: first/last seen, last heartbeat, silence, autopsy verdicts
+One file per boot: DIR/<date>-<boot8>.log, receive-time stamped; autopsies in DIR/reports/. Default DIR is the bench crashlog folder.
+Listens on every interface by default (Wi-Fi LAN and the Tailscale address); no addresses are written to the logs."""
+import json, os, socket, socketserver, sys, threading, time
+
+DIR = "/Volumes/m5pro/bench/crashlog"
+
+
+def ts():
+    return time.strftime("%Y-%m-%dT%H:%M:%S")
+
+
+class H(socketserver.StreamRequestHandler):
+    def handle(self):
+        f = None
+        boot = "unknown"
+        st = self.server.state
+        try:
+            for raw in self.rfile:
+                try:
+                    r = json.loads(raw)
+                except ValueError:
+                    continue
+                k = r.get("k")
+                if k == "hello":
+                    boot = str(r.get("boot", "x"))[:8]
+                    path = os.path.join(self.server.dir, "%s-%s.log" % (time.strftime("%Y%m%d"), boot))
+                    f = open(path, "a", buffering=1)
+                    f.write("%s HELLO kernel=%s slot=%s\n" % (ts(), r.get("kernel"), r.get("slot")))
+                    st[boot] = {"first": st.get(boot, {}).get("first", time.time()), "last": time.time(), "hb": None, "open": True}
+                elif k == "report":
+                    os.makedirs(os.path.join(self.server.dir, "reports"), exist_ok=True)
+                    name = os.path.basename(str(r.get("name", "report.json")))
+                    with open(os.path.join(self.server.dir, "reports", name), "w") as rf:
+                        json.dump(r.get("body"), rf, indent=1)
+                    if f:
+                        f.write("%s REPORT %s %s\n" % (ts(), name, (r.get("body") or {}).get("verdict")))
+                    self.wfile.write(b"ACK %s\n" % name.encode()); self.wfile.flush()
+                elif f:
+                    if k == "kmsg":
+                        f.write("%s K %s\n" % (ts(), r.get("m", "")))
+                    elif k == "hb":
+                        f.write("%s HB %s\n" % (ts(), json.dumps({x: r[x] for x in r if x != "k"})))
+                        st[boot]["hb"] = r
+                    st[boot]["last"] = time.time()
+        finally:
+            if f:
+                f.write("%s CONNECTION-CLOSED\n" % ts())
+                f.close()
+            if boot in st:
+                st[boot]["open"] = False
+
+
+class S(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def udp_loop(port, bind, d):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind((bind, port))
+    path = os.path.join(d, "%s-netconsole.log" % time.strftime("%Y%m%d"))
+    with open(path, "a", buffering=1) as f:
+        while True:
+            m, _a = s.recvfrom(65535)
+            for l in m.decode("utf-8", "replace").splitlines():
+                f.write("%s N %s\n" % (ts(), l))
+
+
+def serve(d, tcp, udp, bind):
+    os.makedirs(d, exist_ok=True)
+    srv = S((bind, tcp), H)
+    srv.dir, srv.state = d, {}
+    threading.Thread(target=udp_loop, args=(udp, bind, d), daemon=True).start()
+    print("m5-crashlog-recv: tcp %d udp %d -> %s" % (tcp, udp, d), flush=True)
+    srv.serve_forever()
+
+
+def status(d):
+    import glob
+    for p in sorted(glob.glob(os.path.join(d, "*-*.log")))[-10:]:
+        lines = open(p, errors="replace").read().splitlines()
+        hb = [l for l in lines if " HB " in l]
+        closed = lines and "CONNECTION-CLOSED" in lines[-1]
+        print("%s  %d lines  last HB: %s  %s" % (os.path.basename(p), len(lines), hb[-1][:19] if hb else "-", "(stream ended: clean stop or freeze, compare with the autopsy)" if closed else "(stream open)"))
+    for p in sorted(glob.glob(os.path.join(d, "reports", "*.json")))[-5:]:
+        j = json.load(open(p))
+        print("report %s: %s: %s" % (os.path.basename(p), j.get("verdict"), j.get("why", "")[:110]))
+
+
+if __name__ == "__main__":
+    a = sys.argv[1:]
+    o = {"--dir": DIR, "--tcp": "6667", "--udp": "6666", "--bind": ""}
+    for i, x in enumerate(a):
+        if x in o and i + 1 < len(a):
+            o[x] = a[i + 1]
+    if a and a[0] == "serve":
+        serve(o["--dir"], int(o["--tcp"]), int(o["--udp"]), o["--bind"])
+    elif a and a[0] == "status":
+        status(o["--dir"])
+    else:
+        print(__doc__)
