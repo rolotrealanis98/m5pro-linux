@@ -50,11 +50,12 @@ if [ "$(cat /sys/block/nvme0n1/queue/discard_max_bytes)" != 0 ]; then systemctl 
 say "systemd-oomd (needs CONFIG_PSI: next6 and later)"
 if [ -e /proc/pressure/memory ]; then systemctl enable --now systemd-oomd.service; else echo "   no /proc/pressure: left off"; fi
 
-say "idle for $U: Omarchy's shell does it (no hypridle): screensaver off, lock at 5 min, panel off 5 s after the lock"
+say "idle for $U: Omarchy's shell does it (no hypridle): screensaver at 2.5 min, lock at 5 min, panel off 5 s after the lock"
 # The shell's idle service (plugins/services/idle) reads idle.screensaver / idle.lock (seconds, 0 = off) from
 # shell.json and reloads it by itself; the lock screen blanks the panel 5 s after locking
-# (omarchy-brightness-display off = hl.dsp.dpms disable, DCP cycle checked 2026-11-16). The screensaver
-# (alacritty + ttfx at 120 fps) cost ~7700 IPIs/s on next4, so it goes; turn it back on in shell.json.
+# (omarchy-brightness-display off = hl.dsp.dpms disable, DCP cycle checked 2026-11-16). The screensaver was
+# off from 2026-11-16 (software rendering on next4: ~7700 IPIs/s). With the GPU (2026-12-04, 12-03 daily) it
+# runs at 3% CPU, the same as idle, with about 10000 more IPIs/s while it shows: Omarchy's 150 s again.
 H=$(getent passwd "$U" | cut -d: -f6)
 SJ=$H/.config/omarchy/shell.json
 if [ -f "$SJ" ]; then
@@ -64,7 +65,7 @@ import json, sys
 p = sys.argv[1]
 d = json.load(open(p))
 idle = d.setdefault("idle", {})
-idle["screensaver"] = 0
+idle["screensaver"] = 150
 idle.setdefault("lock", 300)
 open(p, "w").write(json.dumps(d, indent=2) + "\n")
 print("   idle:", json.dumps(idle))
@@ -73,7 +74,6 @@ EOF
 else
   echo "   $SJ missing: idle left alone"
 fi
-pkill -f org.omarchy.screensaver 2>/dev/null || true
 # The bring-up never ran Omarchy's installer step install/config/lockscreen-pam.sh, so the lock screen refused
 # every lock ("lock-denied: missing-pam" in the shell log). Its own helper writes the PAM file; the shell watches it.
 if [ ! -f /etc/pam.d/omarchy-lock-password ]; then

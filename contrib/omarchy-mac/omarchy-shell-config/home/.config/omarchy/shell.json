@@ -112,7 +112,7 @@
   },
   "idle": {
     "lock": 300,
-    "screensaver": 0
+    "screensaver": 150
   },
   "plugins": [
     {
