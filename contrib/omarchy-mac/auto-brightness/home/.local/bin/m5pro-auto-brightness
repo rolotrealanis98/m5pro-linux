@@ -5,7 +5,8 @@ Panel backlight (apple-panel-bl) and keyboard backlight (kbd_backlight) follow t
 (aop_als, IIO in_illuminance_input). A manual change (brightness keys, slider) is learned as a multiplier
 on the curve, so it shifts the curve instead of being fought. Paused while the panel is off or locked.
 Inactivity (a hypridle child, so video/idle inhibitors are honoured): the keyboard light fades out after
-kbd_idle_off_s, the panel dims after panel_idle_dim_s; both come back on the next input.
+kbd_idle_off_s, the panel dims after panel_idle_dim_s; both come back on the next input. A closed lid
+keeps the keyboard light out as well (clamshell on an external display), and opening it brings it back.
 
   m5pro-auto-brightness on|off|toggle|status|reset|run [--dry-run]
   m5pro-auto-brightness idle 0|1|2     (called by the hypridle child: 0 active, 1 keyboard off, 2 also dim)
@@ -42,6 +43,7 @@ DEFAULTS = {
     "panel_idle_dim_s": 120,   # panel dims after this many seconds (Omarchy locks at idle.lock, default 300)
     "panel_idle_dim_factor": 0.5,  # dim to this fraction of the current level ...
     "panel_idle_dim_min_pct": 8.0, # ... but not below this
+    "kbd_off_lid_closed": True,    # keyboard light out while the lid is closed, as on macOS
 }
 
 
@@ -104,6 +106,17 @@ def screen_awake():
         if "LOCK" in (m.get("solitaryBlockedBy") or []):
             return False
     return True
+
+
+def lid_closed():
+    """logind's LidClosed; unknown counts as open."""
+    try:
+        out = subprocess.run(["busctl", "get-property", "org.freedesktop.login1", "/org/freedesktop/login1",
+                              "org.freedesktop.login1.Manager", "LidClosed"],
+                             capture_output=True, text=True, timeout=2)
+        return out.stdout.split() == ["b", "true"]
+    except Exception:
+        return False
 
 
 class Dev:
@@ -255,6 +268,7 @@ def run(dry):
         log("keyboard manual restored: %d/%d" % (int(hold["val"]), kbd.max))
     wfail_until = 0.0
     idle_prev = 0
+    lid, last_lid_check = False, 0.0
     ramps = {}                    # "panel"/"kbd" -> (dev, from, to, t0, dur): inactivity fades, ours alone
     p_rest = p_dim = None         # panel level before the dim / the dimmed level
     k_rest = None                 # keyboard level before it faded out
@@ -322,6 +336,14 @@ def run(dry):
         # --- inactivity: 1 = keyboard light out, 2 = panel dimmed as well; any input = 0
         idle_child_check(t)
         lvl = idle_level()
+        if c["kbd_off_lid_closed"] and t - last_lid_check >= 1.0:
+            last_lid_check = t
+            was, lid = lid, lid_closed()
+            if lid != was:
+                log("lid %s" % ("closed: keyboard off" if lid else "open"))
+        if lid:
+            # The keyboard is under the lid: its light stays out even while an external display is in use.
+            lvl = max(lvl, 1)
         if lvl != idle_prev:
             log("inactivity: %s" % {0: "active", 1: "keyboard off", 2: "dim"}[lvl])
             if lvl > 0 and k_rest is None and kbd and k_act > 0 and not paused:

@@ -32,7 +32,7 @@ a learned multiplier does the job here.
 - Tune: `~/.config/m5pro-auto-brightness/config.toml`, then `systemctl --user restart m5pro-auto-brightness`. The
   main knob is `curve = [[lux, percent], ...]` (raise a number to make that light level brighter). Others: `deadband_pct`,
   `ramp_pct_per_s`, `tau_up_s`, `tau_down_s`, `learn`, `kbd_on_below_lux`, `kbd_off_above_lux`, `kbd_level_pct`, `kbd_idle_off_s`, `panel_idle_dim_s`,
-  `panel_idle_dim_factor`, `panel_idle_dim_min_pct` (0 disables an inactivity step). All defaults are at
+  `panel_idle_dim_factor`, `panel_idle_dim_min_pct` (0 disables an inactivity step), `kbd_off_lid_closed` (keyboard light out while the lid is closed, also in clamshell on an external display; default on). All defaults are at
   the top of `~/.local/bin/m5pro-auto-brightness`.
 - Watch: `journalctl --user -u m5pro-auto-brightness -f`; `m5pro-auto-brightness status` (current lux, panel, target, ratio).
 - Safe test without writing: `M5PRO_AB_NOPAUSE=1 m5pro-auto-brightness run --dry-run` (stop the service first or just run it alongside; dry-run only logs).

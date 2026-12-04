@@ -15,3 +15,4 @@ curve = [[0, 22], [3, 28], [10, 34], [30, 44], [100, 60], [300, 75], [1000, 90],
 # panel_idle_dim_s = 120         # panel dims after this many seconds (Omarchy still locks at idle.lock)
 # panel_idle_dim_factor = 0.5    # dim to this fraction of the current level ...
 # panel_idle_dim_min_pct = 8.0   # ... but not below this
+# kbd_off_lid_closed = true      # keyboard light out while the lid is closed (clamshell included)
