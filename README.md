@@ -60,13 +60,12 @@ main's macaudio grant rule needs (#269).
 `gpupm-observed` (macOS's GPU power values: +8.5 % glmark at the same idle power). 2026-11-27: the #3280 plug test (above). **Waiting for hardware or the owner:** the encrypted-root unlock (`encryption-2`; the scratch-file test passed on 2026-11-23), the first Proton game. AirDrop is being rebuilt on the
 daily kernel. Distribution work in progress: package recipes and an `m5pro-boot` CLI ([`contrib/distro/`](contrib/distro/)), and omarchy-mac-installer support for the J716s (simulation only).
 
-**Upstream** (`aurora-silicon/linux`): merged #1082, #1083, #1084, #1152, #1160, #1167 (the J716s device tree), #1174, #1182, #1183, #1240, #1241, #1242. **Opened on 2026-11-26/27:**
-**#3280** (tipd hotplug: survive probe-time read errors, recover lost plug events; plug row posted), **#3281** (J716s device tree: Touch ID, fans, the left-front USB4 router),
-**#3282** (Wi-Fi: join open networks; open-network row posted, ready), **#3283** (DCP: refuse panel brightness after a display-processor crash). **#2070** (refuse deep sleep where the
-27.x display sleep is unknown) has main merged in and carries a hardware row; **#2293** (Neural Engine) has its row posted; **#1173** (M5 GPU InitData) is open. aura: **#503** and **#504** updated;
-**#502** failed its hardware boot on 2026-11-27 before the hand-off (`SMP: boot CPU RVBAR check failed`: aura main lacks the J716s RVBAR relay; not #502's change); **#274** (the J716s boot) is open.
-Stale omacom PRs were closed as superseded, and test-result comments were posted on 15 PRs by other people. For the Omarchy project:
-[omacom/linux-aurora #413](https://github.com/omacom/linux-aurora/pull/413) and omacom/omarchy-mac-pkgs #103. [`contrib/validated/aurora/prs/`](contrib/validated/aurora/prs/)
+**Upstream** (`aurora-silicon/linux`, as of 2026-12-05): merged #1082, #1083, #1084, #1152, #1160, #1167 (the J716s device tree), #1173 (M5 GPU InitData), #1174, #1182, #1183, #1240, #1241, #1242,
+#3280 (tipd hotplug), #3282 (Wi-Fi open networks), #3283 (DCP brightness after a crash), #3696 (J716s DT: Touch ID, fans, left-front USB4; replaced #3281) and #2293 (Neural Engine DT, RyanTheTide's).
+**Open:** **#2070** (deep-sleep endpoint guards: approved, waits for the J714s lab row), **#4300** (J716s HDMI DT: bot-approved after aura #674, needs a maintainer approval),
+**#4501** (no DSC on a clockless external engine; replaced #3922 on a fresh branch with the color-cache fix) and **#4495** (HDMI standby hold; replaced #4317 with the deadline and HPD-error fixes);
+both need a J716s row at head (`bench/requests/dailymain-1205.md`). aura: **#502** (DAPF clamp) waits for a J714s row or a re-enrolled Stage 1 here; #503, #504 and #274 were closed.
+For the Omarchy project: omacom/omarchy-mac-pkgs #103 (waits for review); omacom/linux-aurora #413 was closed. [`contrib/validated/aurora/prs/`](contrib/validated/aurora/prs/)
 
 ## Quick start: build and install a payload
 
