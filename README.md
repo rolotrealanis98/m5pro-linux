@@ -7,7 +7,7 @@ as the build and USB host. Started 2026-10-20.
 This repo holds only what was made or changed here. Upstream sources are pinned in
 [`SOURCES.md`](SOURCES.md), not vendored.
 
-## Status (2026-12-04)
+## Status (2026-12-05)
 
 **Kept current:** this section is updated with every step forward (a new daily, a feature that starts working, a test
 boot built, a PR merged). The capability ledger [`gap-map.csv`](contrib/community/gap-map.csv) was refreshed on
@@ -16,13 +16,13 @@ boot built, a PR merged). The capability ledger [`gap-map.csv`](contrib/communit
 [`contrib/omarchy-mac/INVENTORY.md`](contrib/omarchy-mac/INVENTORY.md). The capability-by-capability map is
 [`contrib/community/FULL-SUPPORT-GAP-MAP.md`](contrib/community/FULL-SUPPORT-GAP-MAP.md) (refreshed 2026-11-17).
 
-**Daily boot:** `daily-20261203-62472004.bin` (**the daily on aurora main**, promoted 2026-12-03; still the quiet and fast boot of 2026-11-23): kernel **7.3.0-ge174b968f5b3**
-(aurora main `0c502a281195` plus 64 J716s commits: the HDMI port, HDMI/DisplayPort audio, the external display engines with modes that would need DSC withheld, and the idle parking;
-record `bench/requests/DAILY-20261203.md`), loader **aura 1.0.0b13 `j716s-next10-hdmi`** (silent, no USB host wait, hands the external display engines over), the enrolled silent A/B stage 1,
+**Daily boot:** `daily-20261205-4758986d.bin` (**the daily on aurora main**, promoted 2026-12-05; still the quiet and fast boot of 2026-11-23, 5.0 s from kernel to userspace): kernel **7.3.0-ge54644a0f6ef**
+(aurora main `2cfb530a3050` plus 74 J716s commits: the HDMI port, HDMI/DisplayPort audio, the external display engines with DSC-only modes withheld (#4501), the HDMI standby hold (#4495), and the idle parking;
+record `bench/requests/DAILY-20261205.md`), loader **aura 1.0.0b13 `j716s-next10-hdmi`** (silent, no USB host wait, hands the external display engines over), the enrolled silent A/B stage 1,
 quiet boot arguments (`quiet loglevel=3 logo.nologo systemd.show_status=false`), a quiet initramfs and a blank tty1. **No text from the Apple logo to the lock screen**; power-on to the lock
 screen 23.6 s, a restart about 30 s ([`contrib/pending/fast-boot/`](contrib/pending/fast-boot/)). The macOS stub is **27.3 beta (26C5035r)**. **Omarchy 4.6.0-rc3** on the root with a
 greetd login ([`greetd-login/`](contrib/omarchy-mac/greetd-login/)); the stock `omarchy update` works behind [`safe-update`](contrib/omarchy-mac/safe-update/)'s holds.
-Rollback: `boot.bin.prev` = `daily-20261202-22f9b569.bin` (the first daily on main); `touch /etc/m5-verbose` brings the kernel log back on screen. GPU session on **Mesa aurora-wip**
+Rollback: `boot.bin.prev` = `daily-20261202-22f9b569.bin` (the first daily on main; the 12-03 daily is reinstalled with `dailymain-1205-runbook.sh back`); `touch /etc/m5-verbose` brings the kernel log back on screen. GPU session on **Mesa aurora-wip**
 (`afbbb02b06f` plus `c8361db832e`, `/opt/mesa-aurora-20261203-wip2` through `/etc/mesa-aurora/session.env`, [`mesa-aurora-rt-daily/`](contrib/omarchy-mac/mesa-aurora-rt-daily/)):
 Vulkan 1.4 with ray query and acceleration structures on by default; ray-tracing pipelines are off upstream. Speaker protection: speakerguardd v2 1.0.0alpha.2-20.1, which
 main's macaudio grant rule needs (#269).
@@ -51,7 +51,7 @@ main's macaudio grant rule needs (#269).
 | **Works (daily)** | Video decode | H.264, HEVC (10-bit), VP9 and AV1 on the AVD through VA-API: ffmpeg output pixel-identical to software, mpv by default, Chrome with 0 dropped frames. [`avd-video/`](contrib/omarchy-mac/avd-video/) |
 | **Works (daily)** | DRM video | Widevine L3 in Google Chrome arm64 (its bundled CDM loads on the 16K-page kernel); the Shaka Widevine sample plays. [`widevine/`](contrib/omarchy-mac/widevine/) |
 | **In progress** | AirDrop | The N1 firmware starts AWDL and stops after about 11 s; Taildrop is the fallback for iPhone sharing. [`airdrop/`](contrib/omarchy-mac/airdrop/) |
-| **Works (daily)** | HDMI, USB-C displays | **HDMI** at 2560x1600@165 with hotplug and HDMI audio (ELD, ALSA card); **USB-C DisplayPort** on the left-front and right ports at up to 165 Hz uncompressed (2026-11-30). Modes that need DSC (240/260 Hz) are withheld: the external engines' firmware wants a provider clock the ADT does not describe. The internal panel stays on with an external display (lid open); lid-closed not tested. [`extdisp-chain/`](contrib/pending/extdisp-chain/) |
+| **Works (daily)** | HDMI, USB-C displays | **HDMI** at 2560x1600@165 with hotplug and HDMI audio (ELD, ALSA card); **USB-C DisplayPort** on the left-front and right ports at up to 165 Hz uncompressed (2026-11-30). Modes that need DSC (240/260 Hz) are withheld: the external engines' firmware wants a provider clock the ADT does not describe. The internal panel stays on with an external display (lid open); lid-closed not tested. A powered-off HDMI display stays dark in standby (#4495, 2026-12-05). [`extdisp-chain/`](contrib/pending/extdisp-chain/) |
 | **Partial** | Thunderbolt/USB4 | The left-front router tunnels PCIe and USB3 to a Thunderbolt 4 dock (CalDigit Element Hub, 20 Gb/s x 2) and survives an unplug/replug (2026-11-30, on #3696's DT). DisplayPort over USB4 not tested. [`contrib/pending/thunderbolt/`](contrib/pending/thunderbolt/) |
 | **Prepared** | SD card reader | The GL9755 reader on PCIe port 1: device tree node, SD power line, reset pin and DART, plus the PCI SDHCI driver (branch `j716s-sdxc`, DTBs compile). Link tunables are copied from the J714s/K116s; one self-reverting boot checks it. |
 | **Works (daily)** | Fan control | The J716s device tree gives both fans a manual target ([aurora-silicon/linux#3281](https://github.com/aurora-silicon/linux/pull/3281)): `fan1/2_target` are writable, the SMC takes the target and hands the fan back on 0. The driver enforces a 120 s lease and a 90 C guard (fans at maximum, released at 80 C). `m5pro-fan-lead` is installed and runs the fans ahead of the die heat on AC in the performance profile; the `m5pro-fan` command and menu row are built, not installed. [`fan-lead/`](contrib/omarchy-mac/fan-lead/), [`fan-control/`](contrib/omarchy-mac/fan-control/) |
@@ -61,10 +61,9 @@ main's macaudio grant rule needs (#269).
 daily kernel. Distribution work in progress: package recipes and an `m5pro-boot` CLI ([`contrib/distro/`](contrib/distro/)), and omarchy-mac-installer support for the J716s (simulation only).
 
 **Upstream** (`aurora-silicon/linux`, as of 2026-12-05): merged #1082, #1083, #1084, #1152, #1160, #1167 (the J716s device tree), #1173 (M5 GPU InitData), #1174, #1182, #1183, #1240, #1241, #1242,
-#3280 (tipd hotplug), #3282 (Wi-Fi open networks), #3283 (DCP brightness after a crash), #3696 (J716s DT: Touch ID, fans, left-front USB4; replaced #3281) and #2293 (Neural Engine DT, RyanTheTide's).
+#3280 (tipd hotplug), #3282 (Wi-Fi open networks), #3283 (DCP brightness after a crash), #3696 (J716s DT: Touch ID, fans, left-front USB4; replaced #3281), #2293 (Neural Engine DT, RyanTheTide's) and #4501 (no DSC modes on a clockless external engine; replaced #3922; 2026-12-05).
 **Open:** **#2070** (deep-sleep endpoint guards: approved, waits for the J714s lab row), **#4300** (J716s HDMI DT: bot-approved after aura #674, needs a maintainer approval),
-**#4501** (no DSC on a clockless external engine; replaced #3922 on a fresh branch with the color-cache fix) and **#4495** (HDMI standby hold; replaced #4317 with the deadline and HPD-error fixes);
-both need a J716s row at head (`bench/requests/dailymain-1205.md`). aura: **#502** (DAPF clamp) waits for a J714s row or a re-enrolled Stage 1 here; #503, #504 and #274 were closed.
+**#4495** (HDMI standby hold; replaced #4317 with the deadline and HPD-error fixes): approved, J716s row posted at head 2026-12-05. aura: **#502** (DAPF clamp) waits for a J714s row or a re-enrolled Stage 1 here; #503, #504 and #274 were closed.
 For the Omarchy project: omacom/omarchy-mac-pkgs #103 (waits for review); omacom/linux-aurora #413 was closed. [`contrib/validated/aurora/prs/`](contrib/validated/aurora/prs/)
 
 ## Quick start: build and install a payload
