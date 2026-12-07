@@ -68,7 +68,11 @@ sender). Work log and evidence: `/Volumes/m5pro/bench/requests/airdrop-14-usersp
   To *connect*, the sender's Wi-Fi driver must accept the peer as an AirPlay sink: its AWDL data path state flags need
   0x0040 (AirPlay sink) and 0x0400 (solo mode), else "airplayToATVAllowed ... is not an Apple TV" and the connect
   fails at once; during the session the sender runs AWDL in `RealTimeGroup` (all slots on one channel) and the sink
-  must follow it. Both are kernel work (KERNEL-API.md Requests, airplay-20); see Open issues.
+  must follow it. Both are done by the kernel (centauri_awdl API v2, `wip/j716s-awdl-daily4`, KERNEL-API.md section 9):
+  `airplay on` sends `SET_ROLE AIRPLAY=1` (data path state 0x8f43; off: 0x8b03 again) and the kernel then runs the
+  sender's channel sequence within what keeps the N1 and wlan0 up. On an older kernel the command is refused
+  (EOPNOTSUPP): logged, AirPlay still runs (LAN; over AWDL a Mac then refuses to connect). The probe backend sends the
+  flags with `aci-probe.py template --dps-flags`.
 - Design: the daemon runs UxPlay as the desktop user in their session (environment from the user manager), reads its
   exact TXT records from `GET /info?txtAirPlay&txtRAOP` (no CSeq: UxPlay's BLE-discovery form) and answers
   `NAME._airplay._tcp` and `DEVICEID@NAME._raop._tcp` on awdl0 with the EUI-64 address (`mdns.Responder` with several
@@ -176,11 +180,17 @@ Probe backend (kernel 7.3.0-g7826295d7ff0):
 
 ## Open issues
 
-- **Peer-to-peer AirPlay stops at pairing (kernel).** Verified 2026-12-07 with the Studio, AWDL only: listed in Screen
-  Mirroring, connected over awdl0 and reached the code prompt only after the AirPlay-sink flags were sent by hand
-  (`aci-probe.py template ... --dps-flags 0x8f43`, test only); then the MacBook's answers reached the Studio 26 s late
-  because the Studio had moved AWDL to its RealTimeGroup schedule. Needs the two kernel items in KERNEL-API.md
-  (airplay-20). LAN AirPlay is plain UxPlay and is not affected. Record: `requests/airdrop-20-airplay.md`.
+- **Peer-to-peer AirPlay from a macOS 27.3 sender stops at PIN pairing (UxPlay).** The AWDL side works on the
+  `wip/j716s-awdl-daily4` kernel (airplay-21, 2026-12-07): the Studio connects over awdl0, follows our channel
+  sequence and we follow its RealTimeGroup one; the pair-setup round trips take 4-60 ms (were 26 s). Then:
+  UxPlay 1.73.7 (AUR) rejects the Mac's 20-byte SRP proof ("Client Authentication Failure (client_proof_len 20
+  invalid)"; upstream master takes 20, `install-uxplay.sh --git`); with UxPlay master (1.74, r1568) PIN steps 1-3
+  pass on the receiver but the Mac rejects our M6 answer: AirPlayXPCHelper "Pair-setup PIN state 106 failed: -4308"
+  (CommonCrypto kCCUnspecifiedError: the GCM tag of the encrypted server key did not verify; macOS's own receiver
+  code encrypts it with the AES-IV + 2 as UxPlay does, so the difference is elsewhere). UxPlay master also announces
+  itself on the LAN with its own mDNS, which `airplay_lan=no` cannot stop. The AUR 1.73.7 stays installed. Without a
+  PIN (`airplay_pin=off`) the Mac uses the LAN path instead and mirrors (UxPlay master). Record:
+  `requests/airdrop-21-airplay-kernel.md`.
 
 - AWDL datapath on the probe kernel: Studio -> MacBook uploads sometimes lost the end of the TCP stream (no more data,
   no FIN on an established awdl0 connection), and once the Studio's upload connect timed out (`NWError 60`). The
