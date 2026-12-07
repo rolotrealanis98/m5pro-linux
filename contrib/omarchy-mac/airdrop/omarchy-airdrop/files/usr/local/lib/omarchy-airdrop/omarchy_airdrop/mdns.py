@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
-"""mDNS for _airdrop._tcp on awdl0 only (no avahi: avahi would announce on every interface and use NM's addresses).
+"""mDNS for our services (_airdrop._tcp; AirPlay's _airplay._tcp and _raop._tcp) on awdl0 only (no avahi: avahi would announce on every interface and use NM's addresses).
 
-Responder: answers PTR/SRV/TXT/AAAA for our one instance, announces at start (3x, 1 s apart) then every 10 s, says
+Responder: answers PTR/SRV/TXT/AAAA for its instances, announces at start (3x, 1 s apart) then every 10 s, says
 goodbye (TTL 0) at stop. The AAAA is only the EUI-64 link-local address of awdl0's MAC: macOS routes an AWDL peer only
 at fe80::<eui64(mac)>.
 
@@ -122,16 +122,56 @@ def iface_mac(iface):
 
 
 def _rr(name, rtype, data, ttl, flush=True):
-    return encode_name(name) + struct.pack(">HHIH", rtype, 0x8001 if flush else 1, ttl, len(data)) + data
+    """NAME: a dotted name, or already encoded (bytes)."""
+    return (name if isinstance(name, bytes) else encode_name(name)) + struct.pack(">HHIH", rtype, 0x8001 if flush else 1, ttl, len(data)) + data
+
+
+def txt_rdata(items):
+    """TXT rdata from a list of str/bytes items (each at most 255 bytes); an empty TXT is one zero byte."""
+    out = b""
+    for it in items:
+        b = it.encode() if isinstance(it, str) else bytes(it)
+        out += bytes([min(len(b), 255)]) + b[:255]
+    return out or b"\0"
+
+
+def txt_items(rdata):
+    """The items of TXT rdata (bytes), as str."""
+    items, i = [], 0
+    while i < len(rdata):
+        n = rdata[i]
+        if n:
+            items.append(rdata[i + 1:i + 1 + n].decode("utf-8", "replace"))
+        i += 1 + n
+    return items
+
+
+class Service:
+    """One DNS-SD instance: INSTANCE.STYPE (e.g. "Living room" + "_airplay._tcp.local") on PORT with TXT items."""
+
+    def __init__(self, instance, stype, port, txt):
+        self.instance, self.stype, self.port, self.txt = instance, stype, int(port), list(txt)
+        self.sname = f"{instance}.{stype}"
+        b = instance.encode()[:63]                       # one label, dots and all ("Rolo's TV 2.0")
+        self.wire = bytes([len(b)]) + b + encode_name(stype)
 
 
 class Responder(threading.Thread):
-    def __init__(self, iface, instance, host, port, flags=0x88, every=10.0):
-        super().__init__(name="mdns-responder", daemon=True)
-        self.iface, self.instance, self.port, self.every = iface, instance, port, every
-        self.sname = f"{instance}.{STYPE}"
+    """Answers for SERVICES on IFACE only, all on host HOST.local with the EUI-64 address of IFACE's MAC.
+    Responder(iface, instance, host, port[, flags]) is the AirDrop form (one _airdrop._tcp instance, TXT flags=N)."""
+
+    def __init__(self, iface, instance=None, host=None, port=None, flags=0x88, every=10.0, services=None, name=None):
+        super().__init__(name=name or "mdns-responder", daemon=True)
+        self.iface, self.every = iface, every
+        self.services = list(services or [])
+        if instance is not None:
+            self.services.insert(0, Service(instance, STYPE, port, [f"flags={flags}"]))
+        if not self.services:
+            raise ValueError("no service to announce")
+        # AirDrop form kept as attributes (tests and callers read them)
+        self.instance, self.port = self.services[0].instance, self.services[0].port
+        self.sname = self.services[0].sname
         self.hname = f"{host}.local"
-        self.txt = f"flags={flags}".encode()
         self.stop_ev = threading.Event()
         self.sock = None
         self.answered = 0
@@ -144,40 +184,53 @@ class Responder(threading.Thread):
         return a if iface_has_addr(self.iface, a) else None
 
     def build(self, want, ttl=120):
+        """WANT: set of ("ptr"|"srv"|"txt", service index) and "aaaa" (an index-less "ptr"/"srv"/"txt" means
+        service 0, the AirDrop form)."""
+        want = {(w, 0) if w in ("ptr", "srv", "txt") else w for w in want}
         addr = self._addr()
         an, ad = [], []
-        srv = _rr(self.sname, T_SRV, struct.pack(">HHH", 0, 0, self.port) + encode_name(self.hname), ttl)
-        txt = _rr(self.sname, T_TXT, bytes([len(self.txt)]) + self.txt, 4500 if ttl else 0)
         aaaa = _rr(self.hname, T_AAAA, addr, ttl) if addr else None
-        if "ptr" in want:
-            an.append(_rr(STYPE, T_PTR, encode_name(self.sname), 4500 if ttl else 0, flush=False))
-            ad += [srv, txt] + ([aaaa] if aaaa else [])
-        if "srv" in want:
-            an.append(srv)
-            if aaaa:
-                ad.append(aaaa)
-        if "txt" in want:
-            an.append(txt)
+        for i, sv in enumerate(self.services):
+            srv = _rr(sv.wire, T_SRV, struct.pack(">HHH", 0, 0, sv.port) + encode_name(self.hname), ttl)
+            txt = _rr(sv.wire, T_TXT, txt_rdata(sv.txt), 4500 if ttl else 0)
+            if ("ptr", i) in want:
+                an.append(_rr(sv.stype, T_PTR, sv.wire, 4500 if ttl else 0, flush=False))
+                ad += [srv, txt] + ([aaaa] if aaaa else [])
+            if ("srv", i) in want:
+                an.append(srv)
+                if aaaa:
+                    ad.append(aaaa)
+            if ("txt", i) in want:
+                an.append(txt)
         if "aaaa" in want and aaaa:
             an.append(aaaa)
-        ad = [r for r in ad if r not in an]
+        ad = [r for k, r in enumerate(ad) if r not in an and r not in ad[:k]]
         return struct.pack(">HHHHHH", 0, 0x8400, 0, len(an), 0, len(ad)) + b"".join(an) + b"".join(ad)
 
     def wants(self, pkt):
+        """(set of wanted records, any QU question). The AirDrop-only form returns plain "ptr"/"srv"/"txt"."""
         want, qu = set(), False
         for qn, qt, unicast in parse_questions(pkt):
-            if qn == STYPE.lower() and qt in (T_PTR, T_ANY):
-                want.add("ptr")
-            elif qn == self.sname.lower() and qt in (T_SRV, T_ANY):
-                want.add("srv")
-            elif qn == self.sname.lower() and qt in (T_TXT, T_ANY):
-                want.add("txt")
-            elif qn == self.hname.lower() and qt in (T_AAAA, T_ANY):
-                want.add("aaaa")
-            else:
-                continue
-            qu |= unicast
+            hit = False
+            for i, sv in enumerate(self.services):
+                if qn == sv.stype.lower() and qt in (T_PTR, T_ANY):
+                    want.add(("ptr", i)); hit = True
+                elif qn == sv.sname.lower() and qt in (T_SRV, T_ANY, T_TXT):
+                    if qt in (T_SRV, T_ANY):
+                        want.add(("srv", i))
+                    if qt in (T_TXT, T_ANY):
+                        want.add(("txt", i))
+                    hit = True
+            if qn == self.hname.lower() and qt in (T_AAAA, T_ANY):
+                want.add("aaaa"); hit = True
+            if hit:
+                qu |= unicast
+        if len(self.services) == 1:
+            want = {w[0] if isinstance(w, tuple) else w for w in want}
         return want, qu
+
+    def announce_set(self):
+        return {("ptr", i) for i in range(len(self.services))}
 
     def _open(self):
         idx = socket.if_nametoindex(self.iface)
@@ -208,13 +261,14 @@ class Responder(threading.Thread):
         except OSError as e:
             log.error("cannot open mDNS socket on %s: %s", self.iface, e)
             return
-        log.info("announcing %s -> %s:%d on %s", self.sname, self.hname, self.port, self.iface)
+        log.info("announcing %s -> %s on %s", ", ".join(f"{sv.sname}:{sv.port}" for sv in self.services), self.hname,
+                 self.iface)
         t_next, n = time.monotonic(), 0
         while not self.stop_ev.is_set():
             now = time.monotonic()
             if now >= t_next:
                 if self._addr() is not None:
-                    self._send(self.build({"ptr"}))
+                    self._send(self.build(self.announce_set()))
                 n += 1
                 t_next = now + (1.0 if n < 3 else self.every)
             r, _, _ = select.select([self.sock], [], [], max(0.05, min(0.5, t_next - time.monotonic())))
@@ -244,7 +298,7 @@ class Responder(threading.Thread):
             log.debug("query from %s for %s%s", src[0], sorted(want), " QU" if qu else "")
         try:
             if self._addr() is not None:
-                self._send(self.build({"ptr"}, ttl=0))
+                self._send(self.build(self.announce_set(), ttl=0))
         finally:
             self.sock.close()
 

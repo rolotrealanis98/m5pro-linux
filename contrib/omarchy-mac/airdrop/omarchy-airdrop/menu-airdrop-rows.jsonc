@@ -1,8 +1,10 @@
   // AirDrop (m5pro-linux contrib/omarchy-mac/airdrop/omarchy-airdrop): Trigger > AirDrop. Receive for 10 minutes from
   // everyone, or only from imported contacts (omarchy-airdrop contacts import FILE.vcf); send opens the file chooser,
-  // then the device list.
+  // then the device list. AirPlay receiver: iPhones and Macs mirror or play to this Mac, peer-to-peer (AWDL) or on the LAN.
   "trigger.airdrop": {"icon":"󰀂","label":"AirDrop","aliases":["airdrop","air drop"],"description":"Send to and receive from iPhones and Macs"},
   "trigger.airdrop.receive": {"icon":"󰀂","label":"Receive 10 min","description":"From everyone, for 10 minutes","when":"[ \"$(jq -r .mode /run/omarchy-airdrop/state.json 2>/dev/null)\" != receive ]","action":"omarchy-airdrop receive on"},
   "trigger.airdrop.receive-contacts": {"icon":"󰀂","label":"Receive from contacts 10 min","description":"Only senders in your imported contacts (omarchy-airdrop contacts import FILE.vcf)","when":"[ \"$(jq -r .mode /run/omarchy-airdrop/state.json 2>/dev/null)\" != receive ]","action":"omarchy-airdrop receive on --contacts || notify-send -a AirDrop -u critical 'AirDrop' 'Import your contacts first: omarchy-airdrop contacts import FILE.vcf'"},
   "trigger.airdrop.receive-off": {"icon":"󰀂","label":"Stop receiving","when":"[ \"$(jq -r .mode /run/omarchy-airdrop/state.json 2>/dev/null)\" = receive ]","action":"omarchy-airdrop receive off"},
+  "trigger.airdrop.airplay-on": {"icon":"󰐗","label":"AirPlay receiver","aliases":["airplay","screen mirroring","uxplay"],"description":"Let iPhones and Macs mirror or play here (Screen Mirroring), no shared Wi-Fi needed","when":"[ \"$(jq -r .airplay.mode /run/omarchy-airdrop/state.json 2>/dev/null)\" != on ]","action":"omarchy-airdrop airplay on || notify-send -a AirPlay -u critical 'AirPlay' \"$(omarchy-airdrop airplay status 2>&1 | head -1)\""},
+  "trigger.airdrop.airplay-off": {"icon":"󰐗","label":"Stop AirPlay receiver","aliases":["airplay"],"when":"[ \"$(jq -r .airplay.mode /run/omarchy-airdrop/state.json 2>/dev/null)\" = on ]","action":"omarchy-airdrop airplay off"},
   "trigger.airdrop.send": {"icon":"󰒊","label":"Send file…","description":"Pick files, then a nearby iPhone or Mac","action":"omarchy-airdrop pick-send"}

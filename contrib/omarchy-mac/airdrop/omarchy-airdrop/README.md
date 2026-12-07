@@ -1,6 +1,8 @@
 # omarchy-airdrop
 
-AirDrop for Omarchy on the J716s: receive from and send to iPhones and Macs over the N1's own AWDL (`awdl0`).
+AirDrop for Omarchy on the J716s: receive from and send to iPhones and Macs over the N1's own AWDL (`awdl0`). Also an
+AirPlay receiver (UxPlay): iPhones and Macs mirror their screen or play audio to this Mac, peer-to-peer over AWDL
+like to an Apple TV (no shared Wi-Fi network needed), and on the LAN.
 Receiving: from everyone, or only from your contacts (imported from a vCard file); sending: to devices set to Everyone. It replaces the airdrop-13 test scripts (responder, neighbour helper, BLE advert, OpenDrop wrapper,
 sender). Work log and evidence: `/Volumes/m5pro/bench/requests/airdrop-14-userspace.md`,
 `/Volumes/m5pro/bench/requests/airdrop-16-polish.md`; interface for UI work:
@@ -10,7 +12,7 @@ sender). Work log and evidence: `/Volumes/m5pro/bench/requests/airdrop-14-usersp
 |---|---|
 | Scope | t6050 (needs the AWDL kernel: the `centauri_awdl` genetlink family, or the ACI debugfs probe) |
 | Status | installed on the MacBook 2026-12-06; Studio <-> MacBook verified both ways (see "Verified") |
-| Installed | `/usr/local/bin/omarchy-airdrop`, `/usr/local/lib/omarchy-airdrop/` (package, daemon, agent, `aci-probe.py`, `certs/` = Apple's public root and AAI2 CA certificates, pinned), `/etc/omarchy-airdrop.conf`, `unit:omarchy-airdropd.service`, `unit:omarchy-airdrop-sleep.service`, `unit:omarchy-airdrop-agent.service` (user), `/etc/NetworkManager/conf.d/90-awdl0-unmanaged.conf`, `/usr/share/folio/plugins/airdrop/`, ufw rules (8770-8771/tcp, 5353/udp, in on awdl0), Trigger > AirDrop rows in `~/.config/omarchy/extensions/omarchy-menu.jsonc` |
+| Installed | `/usr/local/bin/omarchy-airdrop`, `/usr/local/lib/omarchy-airdrop/` (package, daemon, agent, `aci-probe.py`, `certs/` = Apple's public root and AAI2 CA certificates, pinned), `/etc/omarchy-airdrop.conf`, `unit:omarchy-airdropd.service`, `unit:omarchy-airdrop-sleep.service`, `unit:omarchy-airdrop-agent.service` (user), `/etc/NetworkManager/conf.d/90-awdl0-unmanaged.conf`, `/usr/share/folio/plugins/airdrop/`, ufw rules (8770-8771/tcp, 5353/udp, in on awdl0; AirPlay 7000,7001,7100 tcp/udp on awdl0 and from private LANs, 5353/udp from private LANs), Trigger > AirDrop rows; UxPlay (AUR package, `install-uxplay.sh`) in `~/.config/omarchy/extensions/omarchy-menu.jsonc` |
 | Install | `sudo contrib/omarchy-mac/airdrop/omarchy-airdrop/install.sh --user NAME` (runs `install-item.sh airdrop/omarchy-airdrop`, then the steps below) |
 | Undo | `sudo contrib/omarchy-mac/airdrop/omarchy-airdrop/install.sh --user NAME --remove` (received files stay; `/var/lib/omarchy-airdrop` keeps the instance id and the certificate) |
 | Upstream | t4t5/owly (MIT, Rust) is the long-term home (airdrop-9 plan M4-M6); this service is the reference behaviour to port |
@@ -22,7 +24,7 @@ sender). Work log and evidence: `/Volumes/m5pro/bench/requests/airdrop-14-usersp
 - Files (Folio): right-click > Share > AirDrop.
 - CLI: `omarchy-airdrop status | receive on [--minutes N] [--contacts] | receive off | devices | send FILE... [--to NAME] |
   accept [ID] | decline [ID] | cancel [ID] | watch | pick-send | contacts import FILE.vcf | contacts list | contacts clear
-  | contacts status` (`--json` on status/devices/send, `devices --stream`).
+  | contacts status | airplay on|off|toggle|status` (`--json` on status/devices/send/airplay, `devices --stream`).
 - Incoming: a notification "AirDrop: <sender> wants to send <file>": click = Accept, right-click = Decline (also in
   `makoctl menu`); no answer in 60 s declines. Accepted files go to `~/Downloads` (" (1)" on name clashes), then
   "Received X from Y" (click opens the folder in Files). If the sender cancels or its connection drops before you
@@ -42,6 +44,41 @@ sender). Work log and evidence: `/Volumes/m5pro/bench/requests/airdrop-14-usersp
   needs an Apple ID identity it does not have), so a sender in Contacts Only mode cannot see it.
 - The other side: an iPhone/Mac needs AirDrop set to Everyone. A Mac receiving from us keeps us in its list only while
   its display is on (macOS drops BLE senders with the screen off).
+
+## AirPlay receiver
+
+- `omarchy-airdrop airplay on [--minutes N] | off | toggle | status [--json]`; menu Trigger > AirDrop > AirPlay
+  receiver / Stop AirPlay receiver; the bar panel and a key (`../omarchy-airdrop-ui`). On the iPhone or Mac: Control
+  Center > Screen Mirroring (or the AirPlay audio menu) > "m5pro Linux". The first time a device connects it asks for a
+  code: a notification shows it ("AirPlay code"); the device is then remembered (UxPlay's register file). It turns
+  itself off after 30 minutes without a sender (`--minutes`, `airplay_idle_minutes`), and on suspend, lid close and
+  Wi-Fi off, like AirDrop's receive window.
+- Needs UxPlay: `sudo ./install-uxplay.sh --user NAME` builds the AUR package `uxplay` (FDH2/UxPlay 1.73.7, GPLv3;
+  not vendored) with makepkg and installs it, plus gst-plugins-bad (`v4l2slh264dec`/`v4l2slh265dec`: the AVD
+  hardware decoder, picked by decodebin at rank primary+1) and gst-plugin-va. Video goes to a native Wayland window
+  (`waylandsink`, Hyprland class `uxplay`), sound to PipeWire.
+- How an Apple sender finds a peer-to-peer receiver (measured on the Studio, macOS 27.3, airplay-20): with the AirPlay
+  picker open, its AirPlay browser (AirPlayXPCHelper) runs in "Detailed" mode: it advertises BLE "AirPlay Source"
+  (Apple type 0x0A, flags 0x13 = ActivateNAN + ActivateAWDLNormal + HasAuthTag, plus an auth tag) and browses
+  `_airplay._tcp` and `_raop._tcp` on all interfaces including AWDL, `_airplay-p2p._tcp` on awdl0, and `_airplay._tcp`
+  over Wi-Fi Aware (NAN). An Apple TV keeps AWDL up and simply has its normal `_airplay._tcp`/`_raop._tcp` records on
+  awdl0 ("FullAWDL"); a Mac receiver advertises a short `_airplay-p2p._tcp` record only while a BLE AirPlay Source is
+  near ("PartialAWDL"). We do what the Apple TV does: no BLE needed (a receiver's BLE "AirPlay Target", type 0x09 with
+  its IPv4 address and port, only helps on a shared network; across networks the sender ignores it: "NAT present").
+- Design: the daemon runs UxPlay as the desktop user in their session (environment from the user manager), reads its
+  exact TXT records from `GET /info?txtAirPlay&txtRAOP` (no CSeq: UxPlay's BLE-discovery form) and answers
+  `NAME._airplay._tcp` and `DEVICEID@NAME._raop._tcp` on awdl0 with the EUI-64 address (`mdns.Responder` with several
+  services), holding AWDL up while the mode is on. UxPlay listens on `::` too, so the sender's link-local connection
+  over awdl0 lands on it; its own avahi records cover the LAN (`airplay_lan=no`: UxPlay gets no system bus, `-ble`
+  lets it run without them, only awdl0 is announced). Fixed ports `7100,7000,7001` (TCP and UDP), a stable device id
+  from our instance id, `-pin` (a random code per new sender, `-reg` remembers paired senders: UxPlay's README says
+  macOS needs legacy PIN pairing over AWDL), `-h265` (less data over AWDL), `-nohold`, `-key` in
+  `~/.config/omarchy-airdrop/`. A UxPlay that exits on its own is started again (more than 3 times a minute: off).
+- Settings (`/etc/omarchy-airdrop.conf`): `airplay_name`, `airplay_awdl`, `airplay_lan`, `airplay_pin`
+  (`random` | `off` | 4 digits), `airplay_idle_minutes`, `airplay_ports`, `airplay_h265`, `airplay_videosink`,
+  `airplay_args` (more UxPlay options), `uxplay` (path).
+- Firewall (install.sh): 7000,7001,7100 TCP and UDP in on awdl0 and from private LAN ranges, 5353/udp from private LAN
+  ranges (avahi).
 
 ## Design
 

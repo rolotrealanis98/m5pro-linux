@@ -10,6 +10,9 @@
   omarchy-airdrop accept [ID] | decline [ID]
   omarchy-airdrop watch
   omarchy-airdrop pick-send [FILE...]     file chooser (when no FILE), device chooser, send; for the menu and Folio
+  omarchy-airdrop airplay on [--minutes N] | off | toggle | status [--json]
+                                          AirPlay receiver (UxPlay): iPhones and Macs mirror or play to this Mac,
+                                          peer-to-peer over AWDL (no shared Wi-Fi needed) and on the LAN
 
 Receiving: from everyone, or (--contacts) only from senders whose Apple-signed record matches a contact imported from
 a vCard file. Sending reaches Apple devices set to Everyone (an iPhone for 10 minutes): being a "contact" for them needs
@@ -84,6 +87,8 @@ def print_status(st):
     print(f"awdl: {st['awdl']} ({st['backend']})" + (f", {st['rings_free']} peer rings free" if st.get("rings_free") is not None else ""))
     if st.get("busy"):
         print(f"busy: {st['busy']}")
+    if st.get("airplay"):
+        print_airplay(st["airplay"])
     if st.get("error"):
         print(f"error: {st['error']}")
     c = st.get("contacts") or {}
@@ -95,6 +100,25 @@ def print_status(st):
         arrow = "from" if t["direction"] == "in" else "to"
         print(f"{time.strftime('%H:%M', time.localtime(t['started']))} {t['state']:8} {', '.join(t['files'])} {arrow} {t['peer'] or '?'}"
               + (f": {t['error']}" if t.get("error") else ""))
+
+
+def print_airplay(ap):
+    if ap["mode"] != "on":
+        print("airplay: off" + (f" ({ap['error']})" if ap.get("error") else ""))
+        return
+    where = " + ".join(w for w, on in (("peer-to-peer (AWDL)", ap.get("awdl")), ("LAN", ap.get("lan"))) if on)
+    print(f"airplay: {ap['status']} as “{ap['name']}” on {where or 'nothing'}, port {ap.get('port')}")
+    for p in ap.get("peers") or []:
+        print(f"  sender {p['addr']}" + (f"%{p['iface']}" if p.get("iface") else "") + f" ({p['via']})")
+    if ap.get("client"):
+        print(f"  last sender: {ap['client']['name']} ({ap['client']['model']})")
+    if ap.get("pin"):
+        print(f"  code to enter on the sender: {ap['pin']}")
+    if ap.get("idle_until"):
+        left = max(0, int(ap["idle_until"] - time.time()))
+        print(f"  turns off after {left // 60}:{left % 60:02d} without a sender")
+    if ap.get("error"):
+        print(f"  note: {ap['error']}")
 
 
 def do_send(files, to, secs, as_json, notify_user=False):
@@ -241,6 +265,10 @@ def main(argv=None):
     sub.add_parser("watch")
     p = sub.add_parser("pick-send")
     p.add_argument("files", nargs="*")
+    p = sub.add_parser("airplay")
+    p.add_argument("op", choices=["on", "off", "toggle", "status"])
+    p.add_argument("--minutes", type=int, default=None, help="off after N minutes without a sender (0 = never)")
+    p.add_argument("--json", action="store_true")
     sub.add_parser("_suspend")          # the sleep unit (root): stop AWDL before suspend
     a = ap.parse_args(argv)
     if not a.cmd:
@@ -304,6 +332,24 @@ def main(argv=None):
                 sys.stdout.write(line.decode())
                 sys.stdout.flush()
             return 0
+        if a.cmd == "airplay":
+            if a.op in ("status", "toggle"):
+                st = call({"cmd": "status"})["state"]
+                if a.op == "status":
+                    if a.json:
+                        print(json.dumps(st.get("airplay")))
+                    else:
+                        print_airplay(st.get("airplay") or {"mode": "off"})
+                    return 0
+                a.op = "off" if (st.get("airplay") or {}).get("mode") == "on" else "on"
+            r = call({"cmd": "airplay", "on": a.op == "on", "minutes": a.minutes})
+            if a.json:
+                print(json.dumps(r))
+            elif r.get("ok"):
+                print_airplay(r["state"]["airplay"])
+            else:
+                print(f"failed: {r.get('error')}", file=sys.stderr)
+            return 0 if r.get("ok") else 1
         if a.cmd == "_suspend":
             r = call({"cmd": "suspend", "why": "system suspend"})
             return 0 if r.get("ok") else 1

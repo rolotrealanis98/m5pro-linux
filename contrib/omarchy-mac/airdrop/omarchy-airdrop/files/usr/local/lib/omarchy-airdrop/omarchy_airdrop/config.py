@@ -27,6 +27,17 @@ DEFAULTS = {
     "contacts_country": "1",         # calling code for contacts' phone numbers written without one
     "capture_dir": "",               # if set: the first /Discover and /Ask bodies of each peer are saved there (tests)
     "log_level": "info",
+    # AirPlay receiver (UxPlay; airplay-20)
+    "airplay_name": "",              # what senders list; empty = name
+    "airplay_awdl": "yes",           # answer its records on awdl0 (peer-to-peer: no shared network needed)
+    "airplay_lan": "yes",            # UxPlay's own records on the LAN (avahi)
+    "airplay_pin": "random",         # random (a code for each new sender, then remembered) | off | four digits
+    "airplay_idle_minutes": "30",    # off after this long with no sender connected (0 = never)
+    "airplay_ports": "7100,7000,7001",   # UxPlay -p: mirror data, RTSP (advertised), third; TCP and UDP
+    "airplay_h265": "yes",           # offer HEVC (4K-capable senders use it: less data over AWDL)
+    "airplay_videosink": "waylandsink",  # GStreamer sink for the window (autovideosink would pick X11's xvimagesink)
+    "airplay_args": "",              # more UxPlay options (video decoder, sink, ...), split on spaces
+    "uxplay": "uxplay",
 }
 
 

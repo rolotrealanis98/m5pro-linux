@@ -7,7 +7,8 @@ with the notification daemon (mako on Omarchy):
   declines. Another UI may answer first, or the sender may cancel or lose its connection (DAEMON-API.md ask_closed):
   then this notification is dismissed.
 - received files: "Received X from Y", click opens ~/Downloads in Files (Folio);
-- receive window on/off, failed transfers.
+- receive window on/off, failed transfers;
+- AirPlay receiver on/off and the code a new sender must type ("AirPlay code 1234").
 """
 import json
 import logging
@@ -36,6 +37,7 @@ class Agent:
         self.closed = set()      # ask ids whose ask_closed came before their notification id was known
         self.lock = threading.Lock()
         self.mode = None
+        self.airplay = None
 
     def notify(self, summary, body, actions=(), timeout=None, urgency="normal", wait=False, icon="folder-download"):
         cmd = ["notify-send", "-a", "AirDrop", "-u", urgency, "-i", icon, "-p"]
@@ -125,6 +127,25 @@ class Agent:
                 self.notify("AirDrop", "Receiving is off" + (f": {st['error']}" if st.get("error") else ""))
         self.mode = mode
 
+    def on_airplay_state(self, ap):
+        mode = (ap or {}).get("mode")
+        if self.airplay is not None and mode != self.airplay:
+            if mode == "on":
+                where = "peer-to-peer and LAN" if ap.get("awdl") and ap.get("lan") else (
+                    "peer-to-peer" if ap.get("awdl") else "LAN only")
+                self.notify("AirPlay", f"Receiving as “{ap['name']}” ({where}): Screen Mirroring or AirPlay on an "
+                            f"iPhone or Mac." + (f"\n{ap['error']}" if ap.get("error") else ""), icon="video-display")
+            else:
+                self.notify("AirPlay", "Receiver off" + (f": {ap['error']}" if ap.get("error") else ""),
+                            icon="video-display")
+        self.airplay = mode
+
+    def on_airplay_pin(self, ev):
+        who = (ev.get("client") or {}).get("name") or "The sender"
+        left = max(10, int(ev.get("until", time.time() + 60) - time.time()))
+        self.notify("AirPlay code", f"{who} asks for a code: enter {ev['pin']}", timeout=left, urgency="critical",
+                    icon="video-display")
+
     def run(self):
         while True:
             try:
@@ -140,6 +161,9 @@ class Agent:
                     kind = ev.get("event")
                     if kind == "state":
                         self.on_state(ev["state"])
+                        self.on_airplay_state(ev["state"].get("airplay"))
+                    elif kind == "airplay_pin":
+                        self.on_airplay_pin(ev)
                     elif kind == "ask":
                         threading.Thread(target=self.on_ask, args=(ev["ask"],), daemon=True).start()
                     elif kind == "ask_closed":

@@ -2,8 +2,9 @@
 # install.sh - put omarchy-airdrop on the MacBook (or take it off), as root, from the repo checkout on the Mac.
 #   sudo contrib/omarchy-mac/airdrop/omarchy-airdrop/install.sh --user NAME [--remove] [--no-start]
 # Lays files/ over / with install-item.sh, adds the AWDL probe (../aci-probe.py), the Trigger > AirDrop menu rows,
-# the ufw rules (8770-8771/tcp and 5353/udp, in on awdl0 only), reloads NetworkManager's config and enables
-# omarchy-airdropd, the sleep hook and the user agent.
+# the ufw rules (AirDrop: 8770-8771/tcp and 5353/udp in on awdl0; AirPlay: 7000,7001,7100 tcp+udp in on awdl0 and
+# from private LAN ranges, 5353/udp from them for avahi), reloads NetworkManager's config and enables
+# omarchy-airdropd, the sleep hook and the user agent. The AirPlay receiver needs UxPlay: ./install-uxplay.sh.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 OMAC=$(cd "$HERE/../.." && pwd)
@@ -28,6 +29,17 @@ ufw_rules() {  # $1 = allow | delete allow
   command -v ufw >/dev/null || return 0
   ufw $1 in on awdl0 to any port 8770:8771 proto tcp comment 'omarchy-airdrop' >/dev/null || true
   ufw $1 in on awdl0 to any port 5353 proto udp comment 'omarchy-airdrop mdns' >/dev/null || true
+  # AirPlay (UxPlay, airplay_ports=7100,7000,7001): peer-to-peer on awdl0, and from private LANs with avahi's mDNS
+  local proto net
+  for proto in tcp udp; do
+    ufw $1 in on awdl0 to any port 7000,7001,7100 proto $proto comment 'omarchy-airplay' >/dev/null || true
+    for net in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16; do
+      ufw $1 from $net to any port 7000,7001,7100 proto $proto comment 'omarchy-airplay lan' >/dev/null || true
+    done
+  done
+  for net in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16; do
+    ufw $1 from $net to any port 5353 proto udp comment 'omarchy-airplay lan mdns' >/dev/null || true
+  done
 }
 
 menu_rows() {  # $1 = strip | replace: our block, from its comment line to the "trigger.airdrop.send" row (in place)
@@ -107,4 +119,5 @@ else
   systemctl enable omarchy-airdropd.service
   user_systemctl enable omarchy-airdrop-agent.service || true
 fi
-echo "installed: omarchy-airdrop status | receive on | send FILE --to NAME"
+command -v uxplay >/dev/null || echo "  AirPlay receiver: UxPlay is not installed ($HERE/install-uxplay.sh --user $USER_NAME)"
+echo "installed: omarchy-airdrop status | receive on | send FILE --to NAME | airplay on"
