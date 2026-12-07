@@ -1,14 +1,16 @@
 # SPDX-License-Identifier: MIT
-"""omarchy-airdropd: the root service. Owns AWDL, the mDNS responder, the BLE trigger, the receiver and the sender;
-serves the control socket and the state file (DAEMON-API.md).
+"""omarchy-airdropd: the root service. Owns AWDL, the mDNS responder, the BLE trigger, the receiver and the sender,
+and the AirPlay receiver (UxPlay run as the desktop user, its records answered on awdl0); serves the control socket
+and the state file (DAEMON-API.md).
 
-AWDL runs only while something needs it: the receive window, a scan, a send. Everything stops on suspend (the sleep
-unit calls `suspend`), on lid close, and when Wi-Fi (wlan0) goes down.
+AWDL runs only while something needs it: the receive window, a scan, a send, the AirPlay receiver. Everything stops
+on suspend (the sleep unit calls `suspend`), on lid close, and when Wi-Fi (wlan0) goes down.
 """
 import json
 import logging
 import os
 import pwd
+import re
 import signal
 import socket
 import struct
@@ -17,11 +19,12 @@ import sys
 import threading
 import time
 
-from . import archive, awdl, ble, config, contacts, mdns, receiver, sender
+from . import airplay, archive, awdl, ble, config, contacts, mdns, receiver, sender
 
 log = logging.getLogger("airdrop")
 
 UPLOAD_GRACE = 60      # seconds an accepted upload in flight may go on after the receive window ends
+AIRPLAY_RESTARTS = 3   # UxPlay exits on its own more than this within a minute: AirPlay off with an error
 
 PACK = ("import sys; sys.path.insert(0, %r); from omarchy_airdrop.archive import _main; sys.exit(_main(sys.argv[1:]))"
         % config.LIB_DIR)
@@ -53,8 +56,12 @@ class Daemon:
                       "backend": "none", "busy": None, "name": cfg["name"], "contacts_only": "receive-only",
                       "contacts": None, "contacts_refused": 0, "error": None,
                       "pending_asks": [], "transfers": [], "rings_free": None, "devices": [],
-                      "devices_updated": None, "updated": time.time()}
+                      "devices_updated": None, "airplay": self.airplay_off_state(), "updated": time.time()}
         self.active = {}          # transfer id -> cancel callable
+        self.airplay_lock = threading.RLock()
+        self.uxplay = None
+        self.ap_responder = None
+        self.ap_exits = []
         try:
             self.contacts_info()
         except (ValueError, OSError) as e:
@@ -398,22 +405,11 @@ class Daemon:
             packer.stdin.write(json.dumps({"members": scanned["members"]}).encode())
             packer.stdin.close()
 
-            def chunks():          # the packer's [be32 length][piece] frames
-                while True:
-                    h = packer.stdout.read(4)
-                    if len(h) < 4:
-                        return
-                    n = struct.unpack(">I", h)[0]
-                    b = packer.stdout.read(n)
-                    if len(b) < n:
-                        raise sender.SendError("reading the files failed")
-                    yield b
-
             t["state"] = "waiting"
             cancel = threading.Event()
             self.active[t["id"]] = cancel
             try:
-                sender.send(dev, scanned, chunks(), self.backend.iface, self.ctx, me, cancel=cancel,
+                sender.send(dev, scanned, sender.read_frames(packer.stdout), self.backend.iface, self.ctx, me, cancel=cancel,
                             progress=
                             lambda ph, d, s, tot: prog(ph, d, s, tot), fmt=self.cfg["send_format"])
             finally:
@@ -467,11 +463,171 @@ class Daemon:
             ask_id = pend[0].id
         return self.rx.answer(ask_id, accept)
 
+    # ------------------------------------------------------------------------------------------------ AirPlay
+    def airplay_off_state(self, error=None):
+        return {"mode": "off", "status": "off", "name": self.cfg.get("airplay_name") or self.cfg["name"],
+                "awdl": False, "lan": airplay.yes(self.cfg.get("airplay_lan", "yes")), "port": None, "pin": None,
+                "pin_until": None, "client": None, "peers": [], "since": None, "idle_minutes": None, "idle_until": None,
+                "error": error}
+
+    def airplay_set(self, **kw):
+        with self.lock:
+            self.state["airplay"] = dict(self.state["airplay"], **kw)
+        self.publish()
+
+    def _airplay_pin(self):
+        v = (self.cfg.get("airplay_pin") or "random").strip().lower()
+        if v in ("", "no", "off", "none", "0"):
+            return None
+        if v in ("random", "auto", "yes", "on"):
+            return "random"
+        if re.fullmatch(r"\d{4}", v):
+            return v
+        raise ValueError(f"airplay_pin {v!r}: random | off | four digits")
+
+    def _idle_minutes(self, minutes=None):
+        m = self.cfg.get("airplay_idle_minutes", "30") if minutes is None else minutes
+        return max(0, min(24 * 60, int(m)))
+
+    def airplay_on(self, minutes=None):
+        """Start the AirPlay receiver (or, when on, restart its idle timer). MINUTES: off after this long without a
+        sender connected (0 = only when turned off)."""
+        with self.airplay_lock:
+            idle = self._idle_minutes(minutes)
+            if self.uxplay and self.uxplay.alive() and self.state["airplay"]["mode"] == "on":
+                self.airplay_set(idle_minutes=idle, idle_until=time.time() + idle * 60 if idle else None)
+                return
+            if self.uxplay or self.ap_responder:
+                self.airplay_off("starting again")          # half-dead (UxPlay gone): clean up first
+            pw = self.owner()
+            if pw is None:
+                raise ValueError("no desktop user (user= in /etc/omarchy-airdrop.conf)")
+            name = self.cfg.get("airplay_name") or self.cfg["name"]
+            lan = airplay.yes(self.cfg.get("airplay_lan", "yes"))
+            want_awdl = airplay.yes(self.cfg.get("airplay_awdl", "yes"))
+            if not lan and not want_awdl:
+                raise ValueError("airplay_lan and airplay_awdl are both off")
+            mac = airplay.device_mac(self.instance)
+            ports = airplay.parse_ports(self.cfg.get("airplay_ports") or "7100,7000,7001")
+            env = airplay.session_env(pw)
+            if not lan:
+                env["DBUS_SYSTEM_BUS_ADDRESS"] = "unix:path=/nonexistent"   # no avahi: no LAN records
+            argv = airplay.uxplay_argv(self.cfg, name, mac, self._airplay_pin(), lan, pw.pw_dir)
+            self.airplay_set(**dict(self.airplay_off_state(), mode="on", status="starting", port=ports[1],
+                                    since=time.time()))
+            ux = airplay.UxPlay(argv, pw, env, self._airplay_event, lambda code: self._airplay_exit(ux, code))
+            try:
+                ux.start()
+                self.uxplay = ux
+                txt_ap, txt_raop = airplay.wait_for_info(ports[1], ux.alive)
+            except Exception as e:
+                ux.stop()
+                self.uxplay = None
+                tail = " | ".join(ux.tail[-3:])
+                self.airplay_set(**self.airplay_off_state(error=f"{e}" + (f" ({tail})" if tail else "")))
+                raise
+            awdl_ok, err = False, None
+            if want_awdl:
+                try:
+                    self.awdl_acquire("airplay")
+                    host = "omarchy-ap-" + self.instance[:6]
+                    self.ap_responder = mdns.Responder(self.backend.iface, host=host, name="mdns-airplay",
+                                                       services=airplay.services(name, mac, ports[1], txt_ap,
+                                                                                 txt_raop))
+                    self.ap_responder.start()
+                    awdl_ok = True
+                except Exception as e:
+                    err = f"no peer-to-peer AirPlay: {e}"
+                    log.warning("AirPlay: %s", err)
+                    self.awdl_release("airplay")
+                    if not lan:
+                        ux.stop()
+                        self.uxplay = None
+                        self.airplay_set(**self.airplay_off_state(error=err))
+                        raise
+            self.ap_exits = []
+            self.airplay_set(status="ready", awdl=awdl_ok, lan=lan, error=err, idle_minutes=idle,
+                             idle_until=time.time() + idle * 60 if idle else None)
+            log.info("AirPlay on as %r (%s%s, port %d, idle off after %s min)", name,
+                     "AWDL" if awdl_ok else "", " + LAN" if lan and awdl_ok else ("LAN" if lan else ""), ports[1],
+                     idle or "no")
+
+    def airplay_off(self, why="requested", error=None):
+        with self.airplay_lock:
+            was = self.state["airplay"]["mode"] == "on"
+            if self.ap_responder:
+                self.ap_responder.stop()
+                self.ap_responder = None
+            ux, self.uxplay = self.uxplay, None
+            if ux:
+                ux.stop()
+            self.awdl_release("airplay")
+            self.airplay_set(**self.airplay_off_state(error=error))
+        if was:
+            log.info("AirPlay off (%s)", why)
+
+    def _airplay_event(self, ev):
+        kind = ev["type"]
+        if kind == "pin":
+            until = time.time() + 120
+            self.airplay_set(pin=ev["pin"], pin_until=until)
+            self.emit({"event": "airplay_pin", "pin": ev["pin"], "until": until,
+                       "client": self.state["airplay"].get("client")})
+        elif kind == "request":
+            client = {"name": ev["name"], "model": ev["model"], "deviceid": ev["deviceid"]}
+            self.airplay_set(client=client)
+            self.emit({"event": "airplay_client", "client": client})
+
+    def _airplay_exit(self, ux, code):
+        """UxPlay ended on its own: start it again (a crash in a stream should not end the mode), unless it keeps
+        dying."""
+        def again():
+            with self.airplay_lock:
+                if self.uxplay is not ux or self.state["airplay"]["mode"] != "on":
+                    return
+                now = time.monotonic()
+                self.ap_exits = [t for t in self.ap_exits if now - t < 60] + [now]
+                if len(self.ap_exits) > AIRPLAY_RESTARTS:
+                    self.airplay_off("UxPlay keeps exiting", error=f"UxPlay exited ({code}): "
+                                     + " | ".join(ux.tail[-2:]))
+                    return
+                log.warning("UxPlay exited (%s): starting it again", code)
+                try:
+                    ux.start()
+                except Exception as e:
+                    self.airplay_off("UxPlay restart failed", error=str(e))
+        threading.Thread(target=again, name="uxplay-restart", daemon=True).start()
+
+    def airplay_tick(self):
+        ap = self.state["airplay"]
+        if ap["mode"] != "on" or not ap.get("port"):
+            return
+        peers = airplay.peers(ap["port"])
+        now = time.time()
+        kw = {}
+        if peers != ap.get("peers"):
+            kw["peers"] = peers
+        status = "streaming" if peers else "ready"
+        if status != ap["status"] and ap["status"] in ("ready", "streaming"):
+            kw["status"] = status
+        if not peers and ap.get("client") and ap["status"] == "streaming":
+            kw["client"] = None
+        idle = ap.get("idle_minutes") or 0
+        if peers and idle:
+            kw["idle_until"] = now + idle * 60
+        if ap.get("pin_until") and now > ap["pin_until"]:
+            kw.update(pin=None, pin_until=None)
+        if kw:
+            self.airplay_set(**kw)
+        if not peers and idle and ap.get("idle_until") and now >= ap["idle_until"]:
+            self.airplay_off(f"no sender for {idle} min")
+
     # ------------------------------------------------------------------------------------------------ power
     def suspend(self, why):
         log.info("stopping everything: %s", why)
         self.stop_ops.set()
         self.receive_off(why, graceful=False)
+        self.airplay_off(why)
         rx = self.draining
         if rx:
             rx.drain(0)                                 # an upload let to finish after the window: cut it now
@@ -490,6 +646,7 @@ class Daemon:
                     mode, until = self.state["mode"], self.state["receive_until"]
                 if mode == "receive" and until and time.time() >= until:
                     self.receive_off("receive window over")
+                self.airplay_tick()
                 active = bool(self.holders)
                 if not active:
                     continue
@@ -604,6 +761,12 @@ class Control:
             reply({"ok": True, "state": d.state})
         elif cmd == "contacts":
             reply({"ok": True, "contacts": d.contacts_info()})
+        elif cmd == "airplay":
+            if req.get("on", True):
+                d.airplay_on(req.get("minutes"))
+            else:
+                d.airplay_off()
+            reply({"ok": True, "state": d.state})
         elif cmd == "devices":
             devs = d.devices(float(req.get("secs") or 12), emit=reply if req.get("stream") else None)
             reply({"ok": True, "devices": devs})

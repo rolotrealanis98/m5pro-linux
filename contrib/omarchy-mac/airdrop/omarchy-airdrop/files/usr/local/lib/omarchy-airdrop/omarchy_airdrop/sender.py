@@ -11,6 +11,7 @@ import logging
 import os
 import socket
 import ssl
+import struct
 import threading
 import time
 
@@ -29,6 +30,19 @@ class Declined(SendError):
 
 class Cancelled(SendError):
     pass
+
+
+def read_frames(stream):
+    """The cpio pieces of `archive pack`'s output on STREAM: [be32 length][piece] frames, as it writes them."""
+    while True:
+        h = stream.read(4)
+        if len(h) < 4:
+            return
+        n = struct.unpack(">I", h)[0]
+        b = stream.read(n)
+        if len(b) < n:
+            raise SendError("reading the files failed")
+        yield b
 
 
 def _ctx(cert=None, key=None):
