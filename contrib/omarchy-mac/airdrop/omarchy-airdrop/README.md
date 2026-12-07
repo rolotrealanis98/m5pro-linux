@@ -120,7 +120,9 @@ receive/send is small (TLS + plists + cpio/dvzip + mDNS + one BLE advert). Owly 
   the whole window anyway).
 - Sender (`sender.py`): one request per TLS connection, `/Ask` with TransferID/TransferType/Items/Files then `/Upload`
   at once on a second connection (TransferID + TotalBytes, chunked, dvzip with one record per cpio entry and at most
-  64 KB per record, a `.` entry first, as macOS does); connects retried.
+  64 KB per record, a `.` entry first, as macOS does); connects retried. Records are compressed four at a time (zlib
+  lets go of the GIL), in order, and a record whose middle does not shrink at level 1 (photos, videos, archives) is
+  wrapped at level 0 instead of compressed (airdrop-19: the sender had been the limit, 15 MB/s on the wire for text).
 
 ## Verified (2026-12-06, Mac Studio macOS 27.3)
 
@@ -134,6 +136,10 @@ Probe backend (kernel 7.3.0-g7826295d7ff0):
 - Sleep hook (`systemctl start omarchy-airdrop-sleep.service`): receive off, awdl0 removed, BLE off.
 - Install, reinstall (config kept, no stale backups) and `--remove` (units, files, ufw rules, menu rows gone; the
   NetworkManager file falls back to the airdrop-13 copy it replaced).
+- Throughput: `python3 tests/bench_loopback.py` (loopback only; `--quick`, `--kinds`, `--stages`) drives the real receive
+  path (TLS, chunked dvzip, the extractor child) and send path stage by stage and end to end, with the CPU use of each
+  process: on a Mac Studio the receive path takes 110 to 880 MB/s of wire bytes (small files the least, random data
+  the most) and the send path 60 (text) to 670, both far above the radio.
 - Unit tests: real macOS 27 captures in `tests/fixtures/`; the incoming-ask tests run the daemon and receiver over
   loopback TLS and need `openssl`; the record tests sign test records with a throwaway CA made by `openssl`.
 - Kernel backend (kernel 7.3.0-gf000e3418310 with the `centauri_awdl` API, random AWDL MAC per start, in-kernel
