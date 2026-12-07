@@ -1,0 +1,70 @@
+#!/bin/bash
+# omarchy-airdrop-clipboard: send what is on the clipboard with AirDrop.
+#
+#   copied files (a file manager's Copy)   -> those files
+#   an image                               -> Clipboard <time>.png (or the clipboard's own format)
+#   a web address                          -> <host>.webloc, which Apple devices open as a link
+#   other text                             -> Clipboard <time>.txt
+#
+# The device is chosen the way omarchy-airdrop-send chooses it (the AirDrop panel). Exit: 0, 1 nothing to send,
+# 2 usage; the rest as omarchy-airdrop-send.
+set -uo pipefail
+
+GLYPH_SEND=$'\xf3\xb0\x92\x8a'
+notify() { omarchy-notification-send -g "$GLYPH_SEND" -u "${3:-normal}" "$1" ${2:+"$2"} 2>/dev/null || true; }
+
+[[ ${1:-} == -h || ${1:-} == --help ]] && { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0; }
+
+command -v wl-paste >/dev/null 2>&1 || { notify "AirDrop: no clipboard tool" "wl-paste is missing."; exit 1; }
+
+dir=${XDG_RUNTIME_DIR:-/tmp}/omarchy-airdrop-ui/clipboard
+mkdir -p "$dir" && chmod 700 "$dir"
+find "$dir" -type f -mmin +1440 -delete 2>/dev/null
+
+types=$(wl-paste --list-types 2>/dev/null)
+[[ -n $types ]] || { notify "AirDrop: the clipboard is empty"; exit 1; }
+stamp=$(date +%Y-%m-%d_%H.%M.%S)
+files=()
+
+# Copied files: text/uri-list, or GNOME's x-special/gnome-copied-files ("copy" or "cut" first, then one URI a line).
+uris=""
+if grep -qx 'text/uri-list' <<<"$types"; then
+  uris=$(wl-paste --type text/uri-list 2>/dev/null)
+elif grep -qx 'x-special/gnome-copied-files' <<<"$types"; then
+  uris=$(wl-paste --type x-special/gnome-copied-files 2>/dev/null | tail -n +2)
+fi
+if [[ -n $uris ]]; then
+  while IFS= read -r uri; do
+    uri=${uri%$'\r'}
+    [[ $uri == file://* ]] || continue
+    path=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.unquote(urllib.parse.urlparse(sys.argv[1]).path))' "$uri")
+    [[ -f $path && -r $path ]] && files+=("$path")
+  done <<<"$uris"
+fi
+
+if ((${#files[@]} == 0)); then
+  image=$(grep -m1 -E '^image/(png|jpeg|webp|gif|bmp|tiff|avif|heic)$' <<<"$types")
+  if [[ -n $image ]]; then
+    ext=${image#image/}; [[ $ext == jpeg ]] && ext=jpg
+    out="$dir/Clipboard $stamp.$ext"
+    wl-paste --type "$image" >"$out" 2>/dev/null && [[ -s $out ]] && files+=("$out")
+  fi
+fi
+
+if ((${#files[@]} == 0)) && grep -qE '^(text/plain|UTF8_STRING|STRING|TEXT)' <<<"$types"; then
+  text=$(wl-paste --no-newline --type text/plain 2>/dev/null; printf x); text=${text%x}
+  trimmed=$(sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' <<<"$text")
+  if [[ $trimmed =~ ^https?://[^[:space:]]+$ ]]; then
+    host=$(sed -E 's#^https?://([^/:?\#]+).*#\1#' <<<"$trimmed")
+    out="$dir/${host:-Link} $stamp.webloc"
+    esc=$(sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' <<<"$trimmed")
+    printf '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0">\n<dict>\n\t<key>URL</key>\n\t<string>%s</string>\n</dict>\n</plist>\n' "$esc" >"$out"
+  else
+    out="$dir/Clipboard $stamp.txt"
+    printf '%s' "$text" >"$out"
+  fi
+  [[ -s $out ]] && files+=("$out")
+fi
+
+((${#files[@]})) || { notify "AirDrop: nothing to send" "The clipboard has no files, image or text."; exit 1; }
+exec omarchy-airdrop-send "${files[@]}"

@@ -1,0 +1,6 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: MIT
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from omarchy_airdrop.agent import main
+sys.exit(main())

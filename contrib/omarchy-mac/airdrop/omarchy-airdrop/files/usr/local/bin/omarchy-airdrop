@@ -1,0 +1,7 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: MIT
+# omarchy-airdrop: AirDrop for Omarchy (m5pro-linux contrib/omarchy-mac/airdrop/omarchy-airdrop)
+import sys
+sys.path.insert(0, "/usr/local/lib/omarchy-airdrop")
+from omarchy_airdrop.cli import main
+sys.exit(main())

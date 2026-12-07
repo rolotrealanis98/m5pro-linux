@@ -1,0 +1,40 @@
+#!/bin/bash
+# omarchy-airdrop-toggle: turn AirDrop receiving (Everyone, timed) on or off.
+#
+#   omarchy-airdrop-toggle [toggle|on|off]      default toggle; on lasts 10 minutes (OMARCHY_AIRDROP_MINUTES)
+#
+# Says what happened in a notification. The bar icon follows the service's own state. Exit: 0 ok, 1 failed,
+# 3 AirDrop not installed or not running.
+set -uo pipefail
+
+AIRDROP=(${OMARCHY_AIRDROP_CLI:-omarchy-airdrop})
+GLYPH_SEND=$'\xf3\xb0\x92\x8a'
+MINUTES=${OMARCHY_AIRDROP_MINUTES:-10}
+
+notify() { omarchy-notification-send -g "$GLYPH_SEND" -u "${3:-low}" "$1" ${2:+"$2"} 2>/dev/null || true; }
+
+want=${1:-toggle}
+case $want in toggle|on|off) ;; *) echo "usage: omarchy-airdrop-toggle [toggle|on|off]" >&2; exit 2 ;; esac
+
+command -v "${AIRDROP[0]}" >/dev/null 2>&1 || { notify "AirDrop is not installed" "omarchy-airdrop was not found." critical; exit 3; }
+
+state=$("${AIRDROP[@]}" status --json 2>/dev/null); rc=$?
+((rc == 0)) || { notify "AirDrop is not running" "Start omarchy-airdropd." critical; exit 3; }
+mode=$(jq -r '.mode // "off"' <<<"$state")
+name=$(jq -r '.name // "this computer"' <<<"$state")
+
+if [[ $want == toggle ]]; then [[ $mode == receive ]] && want=off || want=on; fi
+
+if [[ $want == on ]]; then
+  if "${AIRDROP[@]}" receive on --minutes "$MINUTES" >/dev/null 2>&1; then
+    notify "AirDrop: receiving" "For $MINUTES minutes, from everyone, as \"$name\"."
+  else
+    notify "AirDrop: could not start receiving" "" normal; exit 1
+  fi
+else
+  if "${AIRDROP[@]}" receive off >/dev/null 2>&1; then
+    notify "AirDrop: receiving is off"
+  else
+    notify "AirDrop: could not stop receiving" "" normal; exit 1
+  fi
+fi

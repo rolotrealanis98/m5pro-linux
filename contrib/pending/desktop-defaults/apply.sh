@@ -50,7 +50,7 @@ if [ "$(cat /sys/block/nvme0n1/queue/discard_max_bytes)" != 0 ]; then systemctl 
 say "systemd-oomd (needs CONFIG_PSI: next6 and later)"
 if [ -e /proc/pressure/memory ]; then systemctl enable --now systemd-oomd.service; else echo "   no /proc/pressure: left off"; fi
 
-say "idle for $U: Omarchy's shell does it (no hypridle): screensaver at 2.5 min, lock at 5 min, panel off 5 s after the lock"
+say "idle for $U: Omarchy's shell does it (no hypridle): screensaver at 10 min, lock at 30 min, panel off 5 s after the lock"
 # The shell's idle service (plugins/services/idle) reads idle.screensaver / idle.lock (seconds, 0 = off) from
 # shell.json and reloads it by itself; the lock screen blanks the panel 5 s after locking
 # (omarchy-brightness-display off = hl.dsp.dpms disable, DCP cycle checked 2026-11-16). The screensaver was
@@ -65,8 +65,8 @@ import json, sys
 p = sys.argv[1]
 d = json.load(open(p))
 idle = d.setdefault("idle", {})
-idle["screensaver"] = 150
-idle.setdefault("lock", 300)
+idle["screensaver"] = 600
+idle["lock"] = 1800
 open(p, "w").write(json.dumps(d, indent=2) + "\n")
 print("   idle:", json.dumps(idle))
 EOF

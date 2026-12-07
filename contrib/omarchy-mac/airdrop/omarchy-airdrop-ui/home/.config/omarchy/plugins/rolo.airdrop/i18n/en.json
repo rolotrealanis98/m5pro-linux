@@ -1,0 +1,113 @@
+{
+  "title": "AirDrop",
+
+  "status.unavailable": "Service not running",
+  "status.off": "Not receiving",
+  "status.receiving": "Receiving · %1 left",
+  "status.receivingOpen": "Receiving",
+  "status.discover": "Looking for %1",
+  "status.ask": "Waiting for %1",
+  "status.upload": "Sending to %1",
+  "status.sending": "Sending",
+  "status.incoming": "Receiving a file",
+  "status.scanning": "Looking for devices",
+  "status.choosing": "Choose a device",
+  "status.asking": "Someone wants to send",
+
+  "tooltip.unavailable": "AirDrop · service not running",
+  "tooltip.off": "AirDrop · not receiving",
+  "tooltip.receiving": "AirDrop · receiving, %1 left",
+  "tooltip.sending": "AirDrop · sending",
+  "tooltip.incoming": "AirDrop · receiving a file",
+  "tooltip.scanning": "AirDrop · looking for devices",
+  "tooltip.hint": "Right-click: receive on or off",
+  "tooltip.airplayOn": "AirPlay receiver on",
+  "tooltip.airplayStreaming": "AirPlay · mirroring from %1",
+
+  "section.receive": "RECEIVE",
+  "section.airplay": "AIRPLAY",
+  "section.asks": "ASKING TO SEND",
+  "section.nearby": "NEARBY",
+  "section.recent": "RECENT",
+
+  "receive.title": {
+    "one": "Receive for %1 minute",
+    "other": "Receive for %1 minutes"
+  },
+  "receive.hintOn": "Everyone nearby can send to this Mac, shown as “%1”.",
+  "receive.hintOff": "Let any Apple device nearby send files here, shown as “%1”. It turns itself off.",
+  "receive.restart": "Restart timer",
+  "receive.restartTip": "Receive for the full time again, from now",
+
+  "airplay.title": "AirPlay receiver",
+  "airplay.hintOff": "Let an iPhone or Mac mirror its screen here. It turns itself off when idle.",
+  "airplay.starting": "Starting…",
+  "airplay.ready.both": "Ready as “%1” (peer-to-peer + LAN)",
+  "airplay.ready.awdl": "Ready as “%1” (peer-to-peer)",
+  "airplay.ready.lan": "Ready as “%1” (LAN only)",
+  "airplay.ready.none": "Ready as “%1”",
+  "airplay.streaming": "Mirroring from %1",
+  "airplay.aDevice": "a device",
+  "airplay.code": "Code %1",
+  "airplay.codeHint": "Type this code on the iPhone or Mac that is connecting.",
+  "airplay.codeFor": "Type this code on %1.",
+  "airplay.show": "Show",
+  "airplay.showTip": "Go to the AirPlay workspace, where the mirrored screen is",
+  "airplay.showHint": "The screen opens on its own workspace.",
+  "airplay.startFailed": "Could not start AirPlay: %1",
+  "airplay.stopFailed": "Could not stop AirPlay: %1",
+
+  "ask.line": "%1 wants to send %2",
+  "ask.accept": "Accept",
+  "ask.decline": "Decline",
+
+  "nearby.scan": "Look for devices",
+  "nearby.scanning": "Looking…",
+  "nearby.never": "Look for devices to send to. Open AirDrop on the other one and choose Everyone.",
+  "nearby.empty": "No devices found. On the other device, open AirDrop and choose Everyone for 10 minutes, then look again.",
+  "nearby.sendTo": "Send %1 to…",
+  "nearby.cancel": "Cancel",
+  "nearby.hint": "Click a device to send it a file.",
+  "device.mac": "Mac",
+  "device.iphone": "iPhone",
+  "device.ipad": "iPad",
+  "device.unknown": "Apple device",
+
+  "send.file": "Send file…",
+  "send.fileHint": "Pick files, then a device",
+  "send.pickTitle": "Send with AirDrop",
+  "send.chooserFailed": "The file chooser did not open.",
+  "send.done": "Sent to %1",
+  "send.failed": "Not sent: %1",
+
+  "recent.empty": "Nothing sent or received yet.",
+  "recent.from": "From %1",
+  "recent.to": "To %1",
+  "recent.showInFolder": "Show in folder",
+  "recent.state.done": "Done",
+  "recent.state.declined": "Declined",
+  "recent.state.failed": "Failed",
+  "recent.state.asking": "Asking…",
+  "recent.state.waiting": "Waiting…",
+  "recent.state.uploading": "Sending…",
+
+  "files.count": {
+    "one": "%1 file",
+    "other": "%1 files"
+  },
+  "files.more": {
+    "one": "%1 and %2 other",
+    "other": "%1 and %2 others"
+  },
+
+  "unavailable.title": "The AirDrop service is not running",
+  "unavailable.help": "omarchy-airdropd sends and receives. Start it with: systemctl start omarchy-airdropd",
+  "unavailable.stub": "Demonstration mode: nothing is sent over the air.",
+
+  "error.notRunning": "The AirDrop service is not running.",
+  "error.failed": "That did not work.",
+
+  "notify.sent": "AirDrop: sent",
+  "notify.sentTo": "Sent to %1",
+  "notify.failed": "AirDrop: not sent"
+}

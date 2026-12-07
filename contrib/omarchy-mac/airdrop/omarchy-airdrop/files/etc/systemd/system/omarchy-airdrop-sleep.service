@@ -1,0 +1,14 @@
+# omarchy-airdrop (m5pro-linux contrib/omarchy-mac/airdrop/omarchy-airdrop): AWDL and the receive window stop
+# before suspend (the window is not restored at resume).
+[Unit]
+Description=Stop AirDrop (AWDL) before sleep
+Before=sleep.target
+StopWhenUnneeded=yes
+
+[Service]
+Type=oneshot
+ExecStart=-/usr/local/bin/omarchy-airdrop _suspend
+TimeoutStartSec=30
+
+[Install]
+WantedBy=sleep.target

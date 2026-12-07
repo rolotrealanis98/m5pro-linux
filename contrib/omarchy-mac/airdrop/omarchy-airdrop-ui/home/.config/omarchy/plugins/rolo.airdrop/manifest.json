@@ -1,0 +1,55 @@
+{
+  "schemaVersion": 1,
+  "id": "rolo.airdrop",
+  "name": "AirDrop",
+  "version": "1.0.0",
+  "author": "rolo",
+  "license": "MIT",
+  "description": "AirDrop in the bar: receive for ten minutes, nearby devices, send files, answer requests, recent transfers; the AirPlay receiver (screen mirroring to this Mac)",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "AirDrop.qml"
+  },
+  "barWidget": {
+    "displayName": "AirDrop",
+    "description": "Receive for ten minutes (Everyone), send files to nearby Apple devices and see recent transfers",
+    "category": "Network",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "receiveMinutes": 10,
+      "scanOnOpen": "receiving",
+      "backend": "auto"
+    },
+    "schema": [
+      {
+        "key": "receiveMinutes",
+        "type": "integer",
+        "label": "Receive for (minutes)",
+        "min": 1,
+        "max": 60,
+        "step": 1,
+        "defaultValue": 10,
+        "description": "How long Receive stays on before it turns itself off."
+      },
+      {
+        "key": "scanOnOpen",
+        "type": "enum",
+        "label": "Look for devices when the panel opens",
+        "options": ["never", "receiving", "always"],
+        "defaultValue": "receiving",
+        "description": "Looking uses the Wi-Fi radio for a few seconds. 'receiving' only looks while Receive is already on; the panel's refresh button always looks."
+      },
+      {
+        "key": "backend",
+        "type": "enum",
+        "label": "Service",
+        "options": ["auto", "stub"],
+        "defaultValue": "auto",
+        "description": "'stub' uses a pretend service with demo devices and sends nothing over the air."
+      }
+    ]
+  }
+}

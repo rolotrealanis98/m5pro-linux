@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+"""omarchy-airdrop-stub: a stand-in for `omarchy-airdrop` that talks to no radio.
+
+It follows DAEMON-API.md (state file and CLI) so the bar widget can be tried, and tested, before the AirDrop service is
+installed or without waking AWDL. The rolo.airdrop plugin uses it only when its `backend` setting says "stub".
+State lives in $XDG_RUNTIME_DIR/omarchy-airdrop-ui-stub/state.json (a tmpfs path, gone at logout).
+
+  omarchy-airdrop-stub status [--json]
+  omarchy-airdrop-stub receive on [--minutes N] | off
+  omarchy-airdrop-stub devices [--secs N] [--json]
+  omarchy-airdrop-stub send FILE... [--to NAME|ID] [--secs N] [--json]
+  omarchy-airdrop-stub accept [ID] | decline [ID]
+  omarchy-airdrop-stub airplay on [--minutes N] | off | toggle | status [--json]      (on/off/toggle: --json prints {"ok", "state"})
+  omarchy-airdrop-stub demo-ask | demo-incoming | demo-error | demo-reset      (stub only: stage things to look at)
+  omarchy-airdrop-stub demo-airplay-pin [CODE] | demo-airplay-stream | demo-airplay-ready | demo-airplay-error | demo-airplay-fail
+                                                                               (stub only: a sender asking for a code, mirroring,
+                                                                               back to ready, a degraded start, `airplay on` failing)
+"""
+import json
+import os
+import sys
+import time
+
+DIR = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % os.getuid(), "omarchy-airdrop-ui-stub")
+STATE = os.path.join(DIR, "state.json")
+
+DEVICES = [
+    {"id": "a1b2c3d4e5f6", "name": "Demo iPhone", "model": "iPhone17,1", "kind": "iphone", "addr": "fe80::1", "port": 8770},
+    {"id": "a1b2c3d4e5f7", "name": "Demo iPad", "model": "iPad16,3", "kind": "ipad", "addr": "fe80::2", "port": 8770},
+    {"id": "a1b2c3d4e5f8", "name": "Demo Mac Studio", "model": "Mac14,14", "kind": "mac", "addr": "fe80::3", "port": 8770},
+]
+
+
+DEMO_CLIENT = {"name": "Demo iPhone", "model": "iPhone17,1", "deviceid": "4A:11:22:33:44:55"}
+
+
+def airplay_off(error=None):
+    # DAEMON-API.md, state.json "airplay"
+    return {"mode": "off", "status": "off", "name": "m5pro Linux", "awdl": False, "lan": True, "port": None, "pin": None,
+            "pin_until": None, "client": None, "peers": [], "since": None, "idle_minutes": None, "idle_until": None,
+            "error": error}
+
+
+def fresh():
+    return {"version": 1, "mode": "off", "receive_until": None, "awdl": "down", "backend": "stub", "busy": None,
+            "name": "m5pro Linux", "contacts_only": "unsupported", "error": None, "pending_asks": [], "transfers": [],
+            "airplay": airplay_off(), "updated": time.time()}
+
+
+def load():
+    try:
+        with open(STATE) as f:
+            st = json.load(f)
+    except (OSError, ValueError):
+        st = fresh()
+    if st.get("mode") == "receive" and (st.get("receive_until") or 0) <= time.time():
+        st.update(mode="off", receive_until=None, awdl="down")
+    ap = st.setdefault("airplay", airplay_off())
+    now = time.time()
+    if ap["mode"] == "on":
+        if ap.get("pin_until") and now > ap["pin_until"]:
+            ap.update(pin=None, pin_until=None)
+        if ap["status"] != "streaming" and ap.get("idle_until") and now >= ap["idle_until"]:
+            st["airplay"] = airplay_off()      # turned itself off: nobody connected for the idle time
+    return st
+
+
+def save(st):
+    os.makedirs(DIR, exist_ok=True)
+    st["updated"] = time.time()
+    tmp = STATE + ".%d.tmp" % os.getpid()
+    with open(tmp, "w") as f:
+        json.dump(st, f)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, STATE)
+
+
+def out(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+
+def flag(args, name, default=None):
+    if name in args:
+        i = args.index(name)
+        if i + 1 < len(args):
+            v = args[i + 1]
+            del args[i:i + 2]
+            return v
+    return default
+
+
+def drop(args, name):
+    if name in args:
+        args.remove(name)
+        return True
+    return False
+
+
+def status_text(st):
+    if st["mode"] == "receive":
+        left = max(0, int((st.get("receive_until") or 0) - time.time()))
+        text = "mode: receive (%d:%02d left)\nawdl: %s (%s)\n" % (left // 60, left % 60, st["awdl"], st["backend"])
+    else:
+        text = "mode: off\nawdl: %s (%s)\n" % (st["awdl"], st["backend"])
+    return text + airplay_text(st["airplay"])
+
+
+def airplay_text(ap):
+    # the real CLI's print_airplay
+    if ap["mode"] != "on":
+        return "airplay: off" + (" (%s)\n" % ap["error"] if ap.get("error") else "\n")
+    where = " + ".join(w for w, on in (("peer-to-peer (AWDL)", ap.get("awdl")), ("LAN", ap.get("lan"))) if on)
+    text = "airplay: %s as \u201c%s\u201d on %s, port %s\n" % (ap["status"], ap["name"], where or "nothing", ap.get("port"))
+    for p in ap.get("peers") or []:
+        text += "  sender %s%s (%s)\n" % (p["addr"], "%" + p["iface"] if p.get("iface") else "", p["via"])
+    if ap.get("client"):
+        text += "  last sender: %s (%s)\n" % (ap["client"]["name"], ap["client"]["model"])
+    if ap.get("pin"):
+        text += "  code to enter on the sender: %s\n" % ap["pin"]
+    if ap.get("idle_until"):
+        left = max(0, int(ap["idle_until"] - time.time()))
+        text += "  turns off after %d:%02d without a sender\n" % (left // 60, left % 60)
+    if ap.get("error"):
+        text += "  note: %s\n" % ap["error"]
+    return text
+
+
+def cmd_status(args):
+    as_json = drop(args, "--json")
+    st = load()
+    sys.stdout.write((json.dumps(st) + "\n") if as_json else status_text(st))
+    return 0
+
+
+def cmd_receive(args):
+    drop(args, "--json")
+    minutes = int(flag(args, "--minutes", "10") or 10)
+    if not args or args[0] not in ("on", "off") or not 1 <= minutes <= 60:
+        sys.stderr.write("usage: receive on [--minutes 1-60] | off\n")
+        return 2
+    st = load()
+    if args[0] == "on":
+        st.update(mode="receive", receive_until=time.time() + minutes * 60, awdl="up", error=None)
+    else:
+        st.update(mode="off", receive_until=None, awdl="down")
+    save(st)
+    sys.stdout.write(status_text(st))
+    return 0
+
+
+def cmd_airplay(args):
+    as_json = drop(args, "--json")
+    minutes = flag(args, "--minutes")
+    op = args[0] if args else ""
+    if op not in ("on", "off", "toggle", "status") or (minutes is not None and not minutes.isdigit()):
+        sys.stderr.write("usage: airplay on [--minutes N] | off | toggle | status [--json]\n")
+        return 2
+    st = load()
+    if op == "status":
+        sys.stdout.write((json.dumps(st["airplay"]) + "\n") if as_json else airplay_text(st["airplay"]))
+        return 0
+    if op == "toggle":
+        op = "off" if st["airplay"]["mode"] == "on" else "on"
+    if op == "off":
+        st["airplay"] = airplay_off()
+    elif st["airplay"]["mode"] == "on":
+        idle = int(minutes) if minutes is not None else st["airplay"].get("idle_minutes") or 30
+        st["airplay"].update(idle_minutes=idle or None, idle_until=time.time() + idle * 60 if idle else None)
+    else:
+        why = st.get("stub_airplay_fail")
+        if why:
+            st["airplay"] = airplay_off(error=why)
+            save(st)
+            out({"ok": False, "error": why}) if as_json else sys.stderr.write("failed: %s\n" % why)
+            return 1
+        idle = int(minutes) if minutes is not None else 30
+        now = time.time()
+        st["airplay"] = dict(airplay_off(), mode="on", status="starting", awdl=True, lan=True, port=7000, since=now,
+                             idle_minutes=idle or None, idle_until=now + idle * 60 if idle else None)
+        save(st)
+        time.sleep(0.8)                       # UxPlay takes a moment to answer
+        st = load()
+        if st["airplay"]["mode"] == "on" and st["airplay"]["status"] == "starting":
+            st["airplay"]["status"] = "ready"
+    save(st)
+    sys.stdout.write((json.dumps({"ok": True, "state": st}) + "\n") if as_json else airplay_text(st["airplay"]))
+    return 0
+
+
+def cmd_devices(args):
+    as_json = drop(args, "--json")
+    secs = float(flag(args, "--secs", "8") or 8)
+    st = load()
+    st["busy"] = "scanning"
+    save(st)
+    time.sleep(min(secs, 2.0))
+    st = load()
+    st["busy"] = None
+    save(st)
+    if as_json:
+        out(DEVICES)
+    else:
+        for d in DEVICES:
+            sys.stdout.write("%s\t%s\t%s\n" % (d["id"], d["kind"], d["name"]))
+    return 0
+
+
+def cmd_send(args):
+    as_json = drop(args, "--json")
+    to = flag(args, "--to")
+    flag(args, "--secs")
+    files = [a for a in args if not a.startswith("--")]
+    if not files:
+        sys.stderr.write("usage: send FILE... [--to NAME|ID]\n")
+        return 2
+    for f in files:
+        if not os.path.isfile(f):
+            out({"ok": False, "error": "not a file: %s" % f}) if as_json else sys.stderr.write("not a file: %s\n" % f)
+            return 1
+    dev = None
+    for d in DEVICES:
+        if to in (d["id"], d["name"]):
+            dev = d
+    if dev is None and to is None:
+        dev = DEVICES[0]
+    if dev is None:
+        out({"ok": False, "error": "no such device: %s" % to}) if as_json else sys.stderr.write("no such device: %s\n" % to)
+        return 1
+    total = sum(os.path.getsize(f) for f in files) or 1
+    tid = "T%d" % int(time.time() * 1000)
+    st = load()
+    st["busy"] = "sending"
+    save(st)
+    names = [os.path.basename(f) for f in files]
+    steps = [("discover", "Looking for %s" % dev["name"], 0), ("ask", "Waiting for %s to accept" % dev["name"], 0)]
+    for phase, detail, sent in steps:
+        out({"event": "progress", "transfer": tid, "phase": phase, "detail": detail, "sent": sent, "total": total})
+        time.sleep(0.6)
+    for i in range(1, 6):
+        out({"event": "progress", "transfer": tid, "phase": "upload", "detail": names[0], "sent": total * i // 5, "total": total})
+        time.sleep(0.4)
+    out({"event": "progress", "transfer": tid, "phase": "done", "detail": "", "sent": total, "total": total})
+    tr = {"id": tid, "direction": "out", "peer": dev["name"], "files": names, "bytes": total, "state": "done", "error": None,
+          "saved": [], "started": time.time() - 4, "finished": time.time()}
+    st = load()
+    st["busy"] = None
+    st["transfers"] = [tr] + st["transfers"][:9]
+    save(st)
+    out({"ok": True, "transfer": tr})
+    return 0
+
+
+def pick_ask(st, args):
+    asks = st.get("pending_asks") or []
+    want = args[0] if args else (asks[0]["id"] if len(asks) == 1 else None)
+    return next((a for a in asks if a["id"] == want), None)
+
+
+def cmd_answer(args, accept):
+    st = load()
+    ask = pick_ask(st, args)
+    if ask is None:
+        sys.stderr.write("no such ask\n")
+        return 1
+    st["pending_asks"] = [a for a in st["pending_asks"] if a["id"] != ask["id"]]
+    if accept:
+        saved = [os.path.join(os.path.expanduser("~/Downloads"), f["name"]) for f in ask["files"]]
+        tr = {"id": "T" + ask["id"][1:], "direction": "in", "peer": ask["sender"], "files": [f["name"] for f in ask["files"]],
+              "bytes": ask["bytes"], "state": "done", "error": None, "saved": saved, "started": time.time() - 2, "finished": time.time()}
+        st["transfers"] = [tr] + st["transfers"][:9]
+    else:
+        tr = {"id": "T" + ask["id"][1:], "direction": "in", "peer": ask["sender"], "files": [f["name"] for f in ask["files"]],
+              "bytes": ask["bytes"], "state": "declined", "error": None, "saved": [], "started": time.time() - 2, "finished": time.time()}
+        st["transfers"] = [tr] + st["transfers"][:9]
+    save(st)
+    return 0
+
+
+def cmd_demo(name, extra=None):
+    st = load()
+    if name == "demo-ask":
+        aid = "A%d" % int(time.time())
+        st["pending_asks"] = [{"id": aid, "sender": "Demo iPhone", "sender_model": "iPhone17,1",
+                               "files": [{"name": "IMG_2041.HEIC", "type": "public.heic", "size": 2400000}], "bytes": 2400000,
+                               "expires": time.time() + 60}]
+    elif name == "demo-incoming":
+        tid = "T%d" % int(time.time() * 1000)
+        tr = {"id": tid, "direction": "in", "peer": "Demo iPad", "files": ["Notes.pdf", "Sketch.png"], "bytes": 5100000, "state": "done",
+              "error": None, "saved": [os.path.expanduser("~/Downloads/Notes.pdf"), os.path.expanduser("~/Downloads/Sketch.png")],
+              "started": time.time() - 5, "finished": time.time()}
+        st["transfers"] = [tr] + st["transfers"][:9]
+    elif name == "demo-error":
+        st["error"] = "Wi-Fi radio busy: AWDL could not start"
+        st["awdl"] = "error"
+    elif name == "demo-reset":
+        st = fresh()
+    elif name.startswith("demo-airplay-"):
+        demo_airplay(st, name, extra or [])
+    save(st)
+    return 0
+
+
+def demo_airplay(st, name, args):
+    ap = st["airplay"]
+    now = time.time()
+    if name == "demo-airplay-fail":
+        st["stub_airplay_fail"] = "UxPlay is not installed"
+        return
+    if ap["mode"] != "on":                    # the other demos need it running
+        st["airplay"] = ap = dict(airplay_off(), mode="on", status="ready", awdl=True, lan=True, port=7000, since=now,
+                                  idle_minutes=30, idle_until=now + 1800)
+    if name == "demo-airplay-pin":
+        ap.update(status="ready", pin=(args[0] if args else "0427"), pin_until=now + 60, client=dict(DEMO_CLIENT), peers=[])
+    elif name == "demo-airplay-stream":
+        ap.update(status="streaming", pin=None, pin_until=None, client=dict(DEMO_CLIENT), idle_until=now + 1800,
+                  peers=[{"addr": "fe80::4a11:22ff:fe33:4455", "iface": "awdl0", "via": "awdl"}])
+    elif name == "demo-airplay-ready":
+        ap.update(status="ready", pin=None, pin_until=None, client=None, peers=[], error=None)
+    elif name == "demo-airplay-error":
+        ap.update(status="ready", awdl=False, error="no peer-to-peer AirPlay: awdl0 is down")
+
+
+def main(argv):
+    if len(argv) < 2 or argv[1] in ("-h", "--help"):
+        sys.stdout.write(__doc__)
+        return 2
+    cmd, args = argv[1], argv[2:]
+    if cmd == "status":
+        return cmd_status(args)
+    if cmd == "receive":
+        return cmd_receive(args)
+    if cmd == "devices":
+        return cmd_devices(args)
+    if cmd == "airplay":
+        return cmd_airplay(args)
+    if cmd == "send":
+        return cmd_send(args)
+    if cmd in ("accept", "decline"):
+        return cmd_answer(args, cmd == "accept")
+    if cmd.startswith("demo-"):
+        return cmd_demo(cmd, args)
+    sys.stderr.write("unknown command: %s\n" % cmd)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
