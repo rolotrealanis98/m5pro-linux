@@ -1512,7 +1512,7 @@ class AgentTests(unittest.TestCase):
         t.start()
         self.assertTrue(wait_for(lambda: self.a.notes.get("Aabc") == "41"))
         self.a.on_ask_closed("Aabc", "cancelled")
-        self.assertEqual(self.dismissed, [["makoctl", "dismiss", "-n", "41"]])
+        self.assertEqual(self.dismissed, [["gdbus", "call", "--session", "--dest", "org.freedesktop.Notifications", "--object-path", "/org/freedesktop/Notifications", "--method", "org.freedesktop.Notifications.CloseNotification", "41"]])
         note.answered("")                               # mako closed it: notify-send exits without an action
         t.join(3)
         self.assertFalse(t.is_alive())
@@ -1528,7 +1528,7 @@ class AgentTests(unittest.TestCase):
         t.start()
         t.join(3)
         self.assertFalse(t.is_alive())                  # did not wait for an answer to a closed ask
-        self.assertEqual(self.dismissed, [["makoctl", "dismiss", "-n", "42"]])
+        self.assertEqual(self.dismissed, [["gdbus", "call", "--session", "--dest", "org.freedesktop.Notifications", "--object-path", "/org/freedesktop/Notifications", "--method", "org.freedesktop.Notifications.CloseNotification", "42"]])
         self.assertEqual((self.answers, self.a.notes, self.a.closed), ([], {}, set()))
 
     def test_click_answers_the_open_ask(self):

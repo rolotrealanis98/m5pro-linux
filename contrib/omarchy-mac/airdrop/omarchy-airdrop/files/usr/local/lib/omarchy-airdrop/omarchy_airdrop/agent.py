@@ -84,8 +84,14 @@ class Agent:
 
     def dismiss(self, nid):
         if nid:
+            # The spec's CloseNotification works with any notification server (Omarchy's shell, mako, ...)
+            cmd = ["gdbus", "call", "--session", "--dest", "org.freedesktop.Notifications",
+                   "--object-path", "/org/freedesktop/Notifications",
+                   "--method", "org.freedesktop.Notifications.CloseNotification", str(nid)]
             try:
-                subprocess.run(["makoctl", "dismiss", "-n", nid], capture_output=True, timeout=5)
+                r = subprocess.run(cmd, capture_output=True, timeout=5)
+                if getattr(r, "returncode", 0):
+                    log.warning("dismissing notification %s: %s", nid, r.stderr.decode(errors="replace").strip())
             except (OSError, subprocess.TimeoutExpired) as e:
                 log.warning("dismissing notification %s: %s", nid, e)
 
