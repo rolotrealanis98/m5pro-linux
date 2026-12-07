@@ -50,7 +50,7 @@ assert.strictEqual(M.formatCountdown("x"), "0:00")
 
 // ---- barView
 const view = (extra) => M.barView(Object.assign({ hasState: true, state: off, desired: -1, seconds: 0, sending: false, scanning: false, sentFraction: -1 }, extra))
-assert.deepStrictEqual(M.barView({ hasState: false }), { view: "unavailable", label: "", attention: "" })
+assert.deepStrictEqual(M.barView({ hasState: false }), { view: "unavailable", label: "", attention: "", airplay: "" })
 assert.strictEqual(view({}).view, "off")
 assert.strictEqual(view({}).label, "")
 let r = view({ state: Object.assign({}, rx, { busy: "", asks: [] }), seconds: 581 })
@@ -70,6 +70,94 @@ assert.strictEqual(view({ scanning: true }).view, "scanning")
 assert.strictEqual(view({ state: rx, seconds: 100 }).attention, "ask")
 assert.strictEqual(view({ state: Object.assign({}, off, { error: "AWDL failed" }) }).attention, "error")
 assert.strictEqual(view({ state: Object.assign({}, off, { awdl: "error" }) }).attention, "error")
+
+// ---- AirPlay receiver: the `airplay` object of state.json
+assert.strictEqual(off.airplay, null)                                  // an older service: no row
+assert.strictEqual(M.parseState(JSON.stringify({ airplay: "yes" })).airplay, null)
+assert.strictEqual(M.parseState(JSON.stringify({ airplay: [] })).airplay, null)
+const apOff = M.parseState(JSON.stringify({ airplay: { mode: "off", status: "off", name: "m5pro Linux", awdl: false, lan: true, port: null, pin: null, pin_until: null, client: null, peers: [], since: null, idle_minutes: null, idle_until: null, error: null } })).airplay
+assert.deepStrictEqual([apOff.mode, apOff.status, apOff.name, apOff.lan, apOff.port, apOff.pin, apOff.client, apOff.peers.length, apOff.error], ["off", "off", "m5pro Linux", false, 0, "", null, 0, ""])
+const apState = (extra) => Object.assign({ mode: "on", status: "ready", name: "m5pro Linux", awdl: true, lan: true, port: 7000, pin: null, pin_until: null, client: null, peers: [], since: 1765040000, idle_minutes: 30, idle_until: 1765041800, error: null }, extra)
+const apParse = (extra) => M.parseState(JSON.stringify({ airplay: apState(extra) })).airplay
+let ap = apParse({})
+assert.deepStrictEqual([ap.mode, ap.status, ap.awdl, ap.lan, ap.port, ap.idleMinutes, ap.idleUntil, ap.since], ["on", "ready", true, true, 7000, 30, 1765041800, 1765040000])
+// what a sender tells us is cleaned like a device name: control and bidi characters, length
+ap = apParse({ client: { name: "Rolando‮'s\u0007 iPhone\n", model: "iPhone17,1", deviceid: "AA:BB:CC:DD:EE:FF" }, name: "x".repeat(200) })
+assert.deepStrictEqual([ap.client.name, ap.client.model, ap.client.deviceId], ["Rolando 's iPhone", "iPhone17,1", "AA:BB:CC:DD:EE:FF"])
+assert.strictEqual(ap.name.length, 80)
+assert.strictEqual(apParse({ client: { name: "", model: "", deviceid: "" } }).client, null)
+assert.strictEqual(apParse({ client: "iPhone" }).client, null)
+// the code: digits only (and a JSON number gets its leading zero back)
+assert.strictEqual(apParse({ pin: "0427", pin_until: 1765040060 }).pin, "0427")
+assert.strictEqual(apParse({ pin: 427 }).pin, "0427")
+assert.strictEqual(apParse({ pin: "04 27" }).pin, "")
+assert.strictEqual(apParse({ pin: "<b>1</b>" }).pin, "")
+assert.strictEqual(apParse({ pin: "123456789" }).pin, "")
+assert.strictEqual(M.cleanPin("  9876 "), "9876")
+assert.strictEqual(M.cleanPin(null), "")
+assert.strictEqual(M.cleanPin(-3), "")
+// off means no leftovers, whatever the service left in
+ap = M.normalizeAirplay({ mode: "off", status: "streaming", awdl: true, pin: "1234", client: { name: "x" }, idle_minutes: 30, error: "UxPlay exited\u0007 (1)" })
+assert.deepStrictEqual([ap.status, ap.awdl, ap.pin, ap.client, ap.idleMinutes, ap.error], ["off", false, "", null, 0, "UxPlay exited (1)"])
+assert.strictEqual(apParse({ status: "weird" }).status, "starting")
+assert.strictEqual(apParse({ status: "off" }).status, "starting")      // on but "off" cannot be: it is still starting
+assert.strictEqual(apParse({ port: 99999 }).port, 0)
+// peers: capped, via is awdl or lan
+ap = apParse({ status: "streaming", peers: [{ addr: "fe80::1", iface: "awdl0", via: "awdl" }, { addr: "192.168.1.4", iface: null, via: "wifi" }, null].concat(Array.from({ length: 20 }, () => ({ addr: "x" }))) })
+assert.deepStrictEqual([ap.peers[0].via, ap.peers[1].via, ap.peers[1].iface, ap.peers.length], ["awdl", "lan", "", 8])
+
+// ---- airplayView: what the row says
+const air = (extra, input) => M.airplayView(Object.assign({ airplay: apParse(extra || {}), desired: -1, nowSec: 1765040010, error: "" }, input))
+assert.deepStrictEqual(M.airplayView({ airplay: null }), { supported: false, on: false, view: "unsupported", where: "none", name: "", client: "", pin: "", pinLeft: 0, error: "" })
+assert.strictEqual(M.airplayView().supported, false)
+let v = M.airplayView({ airplay: apOff, desired: -1, nowSec: 1 })
+assert.deepStrictEqual([v.supported, v.on, v.view, v.where, v.pin, v.client], [true, false, "off", "none", "", ""])
+v = air()
+assert.deepStrictEqual([v.on, v.view, v.where, v.name], [true, "ready", "both", "m5pro Linux"])
+assert.strictEqual(air({ lan: false }).where, "awdl")
+assert.strictEqual(air({ awdl: false }).where, "lan")
+assert.strictEqual(air({ awdl: false, lan: false }).where, "none")
+assert.strictEqual(air({ status: "starting" }).view, "starting")
+// mirroring: the client's name, if known
+v = air({ status: "streaming", client: { name: "Rolando's iPhone", model: "iPhone17,1" } })
+assert.deepStrictEqual([v.view, v.client], ["streaming", "Rolando's iPhone"])
+assert.strictEqual(air({ status: "streaming" }).client, "")
+assert.strictEqual(air({ status: "streaming", client: { name: "", model: "iPhone17,1" } }).client, "")
+// the code, while it is good
+v = air({ pin: "0427", pin_until: 1765040060 })
+assert.deepStrictEqual([v.pin, v.pinLeft], ["0427", 50])
+assert.strictEqual(air({ pin: "0427", pin_until: 1765040060 }, { nowSec: 1765040060 }).pin, "")   // run out
+assert.strictEqual(air({ pin: "0427", pin_until: 1765040060 }, { nowSec: 1765040060 }).pinLeft, 0)
+v = air({ pin: "0427", pin_until: null })
+assert.deepStrictEqual([v.pin, v.pinLeft], ["0427", 0])             // no end given: shown until the service clears it
+assert.strictEqual(air({ pin: "0427" }, { desired: 0 }).pin, "")
+// the switch follows the click before the service answers
+v = M.airplayView({ airplay: apOff, desired: 1, nowSec: 1 })
+assert.deepStrictEqual([v.on, v.view], [true, "starting"])
+v = air({}, { desired: 0 })
+assert.deepStrictEqual([v.on, v.view, v.where], [false, "off", "none"])
+// errors: the failed command first, else the service's
+assert.strictEqual(air({ error: "no peer-to-peer AirPlay: awdl0 is down" }).error, "no peer-to-peer AirPlay: awdl0 is down")
+assert.strictEqual(M.airplayView({ airplay: apOff, desired: -1, nowSec: 1, error: "failed: UxPlay is not installed\u0007" }).error, "failed: UxPlay is not installed")
+assert.strictEqual(air({ error: "from the service" }, { error: "failed: from the command" }).error, "failed: from the command")
+
+// ---- the bar's small AirPlay mark
+const barAir = (a, extra) => view(Object.assign({ airplay: M.airplayView({ airplay: a, desired: -1, nowSec: 1 }) }, extra))
+assert.strictEqual(view({}).airplay, "")
+assert.strictEqual(barAir(apOff).airplay, "")
+assert.strictEqual(barAir(apParse({})).airplay, "on")
+assert.strictEqual(barAir(apParse({ status: "starting" })).airplay, "on")
+assert.strictEqual(barAir(apParse({ status: "streaming" })).airplay, "streaming")
+assert.strictEqual(barAir(null).airplay, "")
+// AirDrop's own look is not changed by it
+r = barAir(apParse({ status: "streaming" }), { sending: true })
+assert.deepStrictEqual([r.view, r.airplay], ["sending", "streaming"])
+r = barAir(apParse({}), { state: Object.assign({}, rx, { busy: "", asks: [] }), seconds: 581 })
+assert.deepStrictEqual([r.view, r.label, r.attention, r.airplay], ["receiving", "9:41", "", "on"])
+assert.strictEqual(M.barView({ hasState: false, airplay: M.airplayView({ airplay: apParse({}), desired: -1, nowSec: 1 }) }).airplay, "")
+// the service's own error still marks the icon; AirPlay's does not
+assert.strictEqual(barAir(apParse({ error: "no peer-to-peer AirPlay" })).attention, "")
+assert.deepStrictEqual(M.showAirplayArguments(), ["hyprctl", "dispatch", 'hl.dsp.focus({ workspace = "name:AirPlay" })'])
 
 // ---- bytes
 const fmt = (v, d) => v.toFixed(d)

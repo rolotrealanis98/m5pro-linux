@@ -10,7 +10,11 @@ State lives in $XDG_RUNTIME_DIR/omarchy-airdrop-ui-stub/state.json (a tmpfs path
   omarchy-airdrop-stub devices [--secs N] [--json]
   omarchy-airdrop-stub send FILE... [--to NAME|ID] [--secs N] [--json]
   omarchy-airdrop-stub accept [ID] | decline [ID]
+  omarchy-airdrop-stub airplay on [--minutes N] | off | toggle | status [--json]      (on/off/toggle: --json prints {"ok", "state"})
   omarchy-airdrop-stub demo-ask | demo-incoming | demo-error | demo-reset      (stub only: stage things to look at)
+  omarchy-airdrop-stub demo-airplay-pin [CODE] | demo-airplay-stream | demo-airplay-ready | demo-airplay-error | demo-airplay-fail
+                                                                               (stub only: a sender asking for a code, mirroring,
+                                                                               back to ready, a degraded start, `airplay on` failing)
 """
 import json
 import os
@@ -27,10 +31,20 @@ DEVICES = [
 ]
 
 
+DEMO_CLIENT = {"name": "Demo iPhone", "model": "iPhone17,1", "deviceid": "4A:11:22:33:44:55"}
+
+
+def airplay_off(error=None):
+    # DAEMON-API.md, state.json "airplay"
+    return {"mode": "off", "status": "off", "name": "m5pro Linux", "awdl": False, "lan": True, "port": None, "pin": None,
+            "pin_until": None, "client": None, "peers": [], "since": None, "idle_minutes": None, "idle_until": None,
+            "error": error}
+
+
 def fresh():
     return {"version": 1, "mode": "off", "receive_until": None, "awdl": "down", "backend": "stub", "busy": None,
             "name": "m5pro Linux", "contacts_only": "unsupported", "error": None, "pending_asks": [], "transfers": [],
-            "updated": time.time()}
+            "airplay": airplay_off(), "updated": time.time()}
 
 
 def load():
@@ -41,6 +55,13 @@ def load():
         st = fresh()
     if st.get("mode") == "receive" and (st.get("receive_until") or 0) <= time.time():
         st.update(mode="off", receive_until=None, awdl="down")
+    ap = st.setdefault("airplay", airplay_off())
+    now = time.time()
+    if ap["mode"] == "on":
+        if ap.get("pin_until") and now > ap["pin_until"]:
+            ap.update(pin=None, pin_until=None)
+        if ap["status"] != "streaming" and ap.get("idle_until") and now >= ap["idle_until"]:
+            st["airplay"] = airplay_off()      # turned itself off: nobody connected for the idle time
     return st
 
 
@@ -79,8 +100,30 @@ def drop(args, name):
 def status_text(st):
     if st["mode"] == "receive":
         left = max(0, int((st.get("receive_until") or 0) - time.time()))
-        return "mode: receive (%d:%02d left)\nawdl: %s (%s)\n" % (left // 60, left % 60, st["awdl"], st["backend"])
-    return "mode: off\nawdl: %s (%s)\n" % (st["awdl"], st["backend"])
+        text = "mode: receive (%d:%02d left)\nawdl: %s (%s)\n" % (left // 60, left % 60, st["awdl"], st["backend"])
+    else:
+        text = "mode: off\nawdl: %s (%s)\n" % (st["awdl"], st["backend"])
+    return text + airplay_text(st["airplay"])
+
+
+def airplay_text(ap):
+    # the real CLI's print_airplay
+    if ap["mode"] != "on":
+        return "airplay: off" + (" (%s)\n" % ap["error"] if ap.get("error") else "\n")
+    where = " + ".join(w for w, on in (("peer-to-peer (AWDL)", ap.get("awdl")), ("LAN", ap.get("lan"))) if on)
+    text = "airplay: %s as \u201c%s\u201d on %s, port %s\n" % (ap["status"], ap["name"], where or "nothing", ap.get("port"))
+    for p in ap.get("peers") or []:
+        text += "  sender %s%s (%s)\n" % (p["addr"], "%" + p["iface"] if p.get("iface") else "", p["via"])
+    if ap.get("client"):
+        text += "  last sender: %s (%s)\n" % (ap["client"]["name"], ap["client"]["model"])
+    if ap.get("pin"):
+        text += "  code to enter on the sender: %s\n" % ap["pin"]
+    if ap.get("idle_until"):
+        left = max(0, int(ap["idle_until"] - time.time()))
+        text += "  turns off after %d:%02d without a sender\n" % (left // 60, left % 60)
+    if ap.get("error"):
+        text += "  note: %s\n" % ap["error"]
+    return text
 
 
 def cmd_status(args):
@@ -103,6 +146,45 @@ def cmd_receive(args):
         st.update(mode="off", receive_until=None, awdl="down")
     save(st)
     sys.stdout.write(status_text(st))
+    return 0
+
+
+def cmd_airplay(args):
+    as_json = drop(args, "--json")
+    minutes = flag(args, "--minutes")
+    op = args[0] if args else ""
+    if op not in ("on", "off", "toggle", "status") or (minutes is not None and not minutes.isdigit()):
+        sys.stderr.write("usage: airplay on [--minutes N] | off | toggle | status [--json]\n")
+        return 2
+    st = load()
+    if op == "status":
+        sys.stdout.write((json.dumps(st["airplay"]) + "\n") if as_json else airplay_text(st["airplay"]))
+        return 0
+    if op == "toggle":
+        op = "off" if st["airplay"]["mode"] == "on" else "on"
+    if op == "off":
+        st["airplay"] = airplay_off()
+    elif st["airplay"]["mode"] == "on":
+        idle = int(minutes) if minutes is not None else st["airplay"].get("idle_minutes") or 30
+        st["airplay"].update(idle_minutes=idle or None, idle_until=time.time() + idle * 60 if idle else None)
+    else:
+        why = st.get("stub_airplay_fail")
+        if why:
+            st["airplay"] = airplay_off(error=why)
+            save(st)
+            out({"ok": False, "error": why}) if as_json else sys.stderr.write("failed: %s\n" % why)
+            return 1
+        idle = int(minutes) if minutes is not None else 30
+        now = time.time()
+        st["airplay"] = dict(airplay_off(), mode="on", status="starting", awdl=True, lan=True, port=7000, since=now,
+                             idle_minutes=idle or None, idle_until=now + idle * 60 if idle else None)
+        save(st)
+        time.sleep(0.8)                       # UxPlay takes a moment to answer
+        st = load()
+        if st["airplay"]["mode"] == "on" and st["airplay"]["status"] == "starting":
+            st["airplay"]["status"] = "ready"
+    save(st)
+    sys.stdout.write((json.dumps({"ok": True, "state": st}) + "\n") if as_json else airplay_text(st["airplay"]))
     return 0
 
 
@@ -195,7 +277,7 @@ def cmd_answer(args, accept):
     return 0
 
 
-def cmd_demo(name):
+def cmd_demo(name, extra=None):
     st = load()
     if name == "demo-ask":
         aid = "A%d" % int(time.time())
@@ -213,8 +295,30 @@ def cmd_demo(name):
         st["awdl"] = "error"
     elif name == "demo-reset":
         st = fresh()
+    elif name.startswith("demo-airplay-"):
+        demo_airplay(st, name, extra or [])
     save(st)
     return 0
+
+
+def demo_airplay(st, name, args):
+    ap = st["airplay"]
+    now = time.time()
+    if name == "demo-airplay-fail":
+        st["stub_airplay_fail"] = "UxPlay is not installed"
+        return
+    if ap["mode"] != "on":                    # the other demos need it running
+        st["airplay"] = ap = dict(airplay_off(), mode="on", status="ready", awdl=True, lan=True, port=7000, since=now,
+                                  idle_minutes=30, idle_until=now + 1800)
+    if name == "demo-airplay-pin":
+        ap.update(status="ready", pin=(args[0] if args else "0427"), pin_until=now + 60, client=dict(DEMO_CLIENT), peers=[])
+    elif name == "demo-airplay-stream":
+        ap.update(status="streaming", pin=None, pin_until=None, client=dict(DEMO_CLIENT), idle_until=now + 1800,
+                  peers=[{"addr": "fe80::4a11:22ff:fe33:4455", "iface": "awdl0", "via": "awdl"}])
+    elif name == "demo-airplay-ready":
+        ap.update(status="ready", pin=None, pin_until=None, client=None, peers=[], error=None)
+    elif name == "demo-airplay-error":
+        ap.update(status="ready", awdl=False, error="no peer-to-peer AirPlay: awdl0 is down")
 
 
 def main(argv):
@@ -228,12 +332,14 @@ def main(argv):
         return cmd_receive(args)
     if cmd == "devices":
         return cmd_devices(args)
+    if cmd == "airplay":
+        return cmd_airplay(args)
     if cmd == "send":
         return cmd_send(args)
     if cmd in ("accept", "decline"):
         return cmd_answer(args, cmd == "accept")
     if cmd.startswith("demo-"):
-        return cmd_demo(cmd)
+        return cmd_demo(cmd, args)
     sys.stderr.write("unknown command: %s\n" % cmd)
     return 2
 

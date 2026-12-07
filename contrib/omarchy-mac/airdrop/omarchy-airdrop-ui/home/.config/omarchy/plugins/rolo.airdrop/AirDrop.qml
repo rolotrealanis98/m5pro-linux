@@ -6,15 +6,19 @@ import qs.Commons as Commons
 import qs.Ui
 import "AirdropModel.js" as Model
 
-// AirDrop in the bar. The icon shows off / receiving (with the time left) / sending / receiving a file; the panel
-// turns receiving on for ten minutes (Everyone), lists nearby devices, sends files, answers "wants to send"
-// requests and keeps the recent transfers. Everything the service does goes through AirdropClient.qml.
+// AirDrop in the bar. The icon shows off / receiving (with the time left) / sending / receiving a file, with a small
+// triangle in the corner while the AirPlay receiver is on; the panel turns receiving on for ten minutes (Everyone),
+// turns the AirPlay receiver on (iPhones and Macs mirror their screen here, with the code they have to type), lists
+// nearby devices, sends files, answers "wants to send" requests and keeps the recent transfers. Everything the
+// service does goes through AirdropClient.qml.
 //
 //   click        open the panel
 //   right-click  receive on / off
 //   middle-click send a file
-//   keys         j/k move, Enter does, t receive, r look for devices, s send a file, a accept, x decline, Esc close
+//   keys         j/k move, Enter does, t receive, p AirPlay receiver, r look for devices, s send a file, a accept,
+//                x decline, Esc close
 //   IPC          omarchy-shell rolo.airdrop open | close | toggle | receive on|off|toggle | status | scan
+//                omarchy-shell rolo.airdrop airplay on|off|toggle|status
 //                omarchy-shell rolo.airdrop sendFiles '<paths as JSON, or one per line>'
 //                omarchy-shell rolo.airdrop activate <row>      (toggle, scan, device:ID, ...: what Enter does on that row)
 Panel {
@@ -34,6 +38,7 @@ Panel {
 
   readonly property var view: client.barState
   readonly property bool unavailable: !client.hasState
+  readonly property var air: client.airplayState
 
   // Files picked, waiting for a device to be chosen.
   property var pendingFiles: []
@@ -80,7 +85,23 @@ Panel {
     if (unavailable) base = lang.t("tooltip.unavailable")
     else if (view.view === "receiving") base = lang.t("tooltip.receiving").arg(view.label)
     else base = lang.t("tooltip." + view.view, lang.t("tooltip.off"))
+    if (view.airplay === "streaming") base += "\n" + lang.t("tooltip.airplayStreaming").arg(airClient)
+    else if (view.airplay === "on") base += "\n" + lang.t("tooltip.airplayOn")
     return base
+  }
+
+  // Who is mirroring: the sender's name, or "a device" when the service has not heard one.
+  readonly property string airClient: air.client !== "" ? air.client : lang.t("airplay.aDevice")
+
+  // The AirPlay row's status line.
+  readonly property string airplayText: {
+    var name = air.name !== "" ? air.name : client.deviceName
+    switch (air.view) {
+    case "starting": return lang.t("airplay.starting")
+    case "ready": return lang.t("airplay.ready." + air.where, lang.t("airplay.ready.none")).arg(name)
+    case "streaming": return lang.t("airplay.streaming").arg(airClient)
+    default: return lang.t("airplay.hintOff")
+    }
   }
 
   function filesText(files, count) {
@@ -105,6 +126,10 @@ Panel {
   readonly property var navKeys: {
     var keys = ["toggle"]
     if (!unavailable && client.receiving) keys.push("restart")
+    if (air.supported) {
+      keys.push("airplay")
+      if (air.view === "streaming") keys.push("airshow")
+    }
     for (var a = 0; a < client.asks.length; a++) keys.push("ask:" + client.asks[a].id)
     if (!unavailable) {
       keys.push("scan")
@@ -151,6 +176,8 @@ Panel {
   function activate(key) {
     if (key === "toggle") client.toggleReceive()
     else if (key === "restart") client.setReceive(true)
+    else if (key === "airplay") client.toggleAirplay()
+    else if (key === "airshow") { client.showAirplay(); close() }
     else if (key === "scan") scan()
     else if (key === "send") pickFiles(null)
     else if (key === "cancel") pendingFiles = []
@@ -297,7 +324,15 @@ Panel {
       else return "usage: receive on|off|toggle"  // i18n: ignore
       return "ok"
     }
-    // The same as choosing that row in the panel: toggle, restart, scan, send, cancel, device:ID, ask:ID, recent:ID.
+    function airplay(mode: string): string {
+      if (mode === "status") return root.air.view + (root.air.pin !== "" ? " code " + root.air.pin : "") + (root.air.client !== "" ? " " + root.air.client : "")  // i18n: ignore
+      if (!root.air.supported) return "unsupported"  // i18n: ignore
+      if (mode === "toggle") client.toggleAirplay()
+      else if (mode === "on" || mode === "off") client.setAirplay(mode === "on")
+      else return "usage: airplay on|off|toggle|status"  // i18n: ignore
+      return "ok"
+    }
+    // The same as choosing that row in the panel: toggle, restart, airplay, airshow, scan, send, cancel, device:ID, ask:ID, recent:ID.
     function activate(key: string): string {
       if (!/^[a-z]+(:[A-Za-z0-9_-]{1,64})?$/.test(key)) return "bad key"  // i18n: ignore
       root.activate(key)
@@ -322,6 +357,7 @@ Panel {
         iconSize: button.iconSize
         look: root.view.view
         badge: root.view.attention
+        airplay: root.view.airplay
         color: root.view.view === "receiving" ? Commons.Color.accent : root.barForeground
         badgeColor: root.urgent
         badgeRing: root.bar ? root.bar.background : Commons.Color.background
@@ -359,6 +395,7 @@ Panel {
       onTextKey: function(t) {
         var k = t.toLowerCase()
         if (k === "t") client.toggleReceive()
+        else if (k === "p") client.toggleAirplay()
         else if (k === "r") root.scan()
         else if (k === "s") root.pickFiles(null)
         else if (k === "a" && client.asks.length > 0) client.answer(client.asks[0].id, true)
@@ -493,6 +530,126 @@ Panel {
                 hasCursor: root.cursorActive && root.cursorKey === "restart"
                 onClicked: client.setReceive(true)
                 onHovered: function(on) { if (on) root.setCursor("restart") }
+              }
+            }
+          }
+
+          // ---------- AirPlay receiver
+          Column {
+            visible: root.air.supported
+            width: parent.width
+            spacing: Style.space(8)
+
+            PanelSeparator { foreground: root.fg }
+
+            PanelSectionHeader {
+              text: lang.t("section.airplay")
+              foreground: root.fg
+              fontFamily: root.fontFamily
+            }
+
+            Toggle {
+              id: airplayRow
+              width: parent.width
+              label: lang.t("airplay.title")
+              description: root.airplayText
+              checked: client.airplayOn
+              foreground: root.fg
+              fontFamily: root.fontFamily
+              hasCursor: root.cursorActive && root.cursorKey === "airplay"
+              onClicked: client.toggleAirplay()
+              onHovered: function(on) { if (on) root.setCursor("airplay") }
+              onHasCursorChanged: if (hasCursor) root.scrollItemIntoView(airplayRow)
+            }
+
+            // The code the sender has to type, while one is waiting.
+            Rectangle {
+              visible: root.air.pin !== ""
+              width: parent.width
+              implicitHeight: codeColumn.implicitHeight + Style.spacing.rowPaddingX * 2
+              radius: Style.cornerRadius
+              color: Qt.alpha(Commons.Color.accent, 0.14)
+              border.width: 1
+              border.color: Qt.alpha(Commons.Color.accent, 0.7)
+
+              Column {
+                id: codeColumn
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.leftMargin: Style.space(10)
+                anchors.rightMargin: Style.space(10)
+                spacing: Style.space(2)
+
+                Text {
+                  width: parent.width
+                  horizontalAlignment: Text.AlignHCenter
+                  textFormat: Text.PlainText
+                  text: lang.t("airplay.code").arg(root.air.pin)
+                  color: Commons.Color.accent
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.display
+                  font.bold: true
+                }
+
+                Text {
+                  width: parent.width
+                  horizontalAlignment: Text.AlignHCenter
+                  wrapMode: Text.WordWrap
+                  textFormat: Text.PlainText
+                  text: root.air.client !== "" ? lang.t("airplay.codeFor").arg(root.air.client) : lang.t("airplay.codeHint")
+                  color: root.dim
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                }
+              }
+            }
+
+            Text {
+              visible: root.air.error !== ""
+              width: parent.width
+              textFormat: Text.PlainText
+              wrapMode: Text.WordWrap
+              text: root.air.error
+              color: root.urgent
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+            }
+
+            // The mirror opens on its own workspace without taking you there.
+            Item {
+              visible: root.air.view === "streaming"
+              width: parent.width
+              implicitHeight: showRow.implicitHeight
+
+              Text {
+                anchors.left: parent.left
+                anchors.right: showRow.left
+                anchors.rightMargin: Style.space(10)
+                anchors.verticalCenter: parent.verticalCenter
+                textFormat: Text.PlainText
+                wrapMode: Text.WordWrap
+                text: lang.t("airplay.showHint")
+                color: root.dim
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+              }
+
+              Button {
+                id: showRow
+                anchors.right: parent.right
+                width: Math.ceil(implicitWidth)
+                text: lang.t("airplay.show")
+                iconText: Model.glyph("monitor")
+                tooltipText: lang.t("airplay.showTip")
+                fontSize: Style.font.bodySmall
+                iconSize: Style.font.bodySmall
+                foreground: root.fg
+                fontFamily: root.fontFamily
+                bordered: true
+                hasCursor: root.cursorActive && root.cursorKey === "airshow"
+                onClicked: root.activate("airshow")
+                onHovered: function(on) { if (on) root.setCursor("airshow") }
               }
             }
           }

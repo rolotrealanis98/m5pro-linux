@@ -5,7 +5,7 @@
   "version": "1.0.0",
   "author": "rolo",
   "license": "MIT",
-  "description": "AirDrop in the bar: receive for ten minutes, nearby devices, send files, answer requests, recent transfers",
+  "description": "AirDrop in the bar: receive for ten minutes, nearby devices, send files, answer requests, recent transfers; the AirPlay receiver (screen mirroring to this Mac)",
   "kinds": [
     "bar-widget"
   ],

@@ -10,6 +10,10 @@ var MAX_ASKS = 5
 var MAX_TRANSFERS = 10
 var MAX_FILES = 50
 var MAX_DEVICES = 40
+var MAX_PEERS = 8
+
+// The Hyprland workspace the AirPlay video window opens on (snippets/windows-airdrop-ui.lua names the same one).
+var AIRPLAY_WORKSPACE = "AirPlay"
 
 // Nerd Font (Material Design) code points, written as numbers so no tool can strip them from this file.
 var GLYPH = {
@@ -30,7 +34,8 @@ var GLYPH = {
   send: 0xF048A,
   clock: 0xF051F,
   stop: 0xF04DB,
-  plus: 0xF0415
+  plus: 0xF0415,
+  monitor: 0xF0379
 }
 
 function glyph(name) {
@@ -118,6 +123,60 @@ function normalizeTransfer(t) {
   }
 }
 
+var AIRPLAY_STATUS = ["off", "starting", "ready", "streaming"]
+
+// The sender that last asked to connect: {name, model, deviceid} as UxPlay heard it, so as untrusted as a device name.
+function normalizeAirplayClient(c) {
+  if (!c || typeof c !== "object" || Array.isArray(c)) return null
+  var name = cleanText(c.name, MAX_NAME)
+  var model = cleanText(c.model, 40)
+  var deviceId = cleanText(c.deviceid, 40)
+  if (name === "" && model === "" && deviceId === "") return null
+  return { name: name, model: model, deviceId: deviceId }
+}
+
+// The code a sender types: digits only, or "". A JSON number loses its leading zeros, so it is padded to four.
+function cleanPin(value) {
+  var s = typeof value === "number" && isFinite(value) && value >= 0 ? ("0000" + Math.floor(value)).slice(-4) : (typeof value === "string" ? value.trim() : "")
+  return /^[0-9]{1,8}$/.test(s) ? s : ""
+}
+
+// The `airplay` object of state.json (and of `omarchy-airdrop airplay status --json`), or null when the service has
+// none (an older service: there is no AirPlay receiver to show).
+function normalizeAirplay(a) {
+  if (!a || typeof a !== "object" || Array.isArray(a)) return null
+  var on = a.mode === "on"
+  var status = AIRPLAY_STATUS.indexOf(a.status) >= 0 ? a.status : "starting"
+  if (!on) status = "off"
+  else if (status === "off") status = "starting"
+  var peers = []
+  var list = Array.isArray(a.peers) ? a.peers : []
+  for (var i = 0; i < list.length && peers.length < MAX_PEERS; i++) {
+    var p = list[i]
+    if (!p || typeof p !== "object") continue
+    peers.push({ addr: cleanText(p.addr, 64), iface: cleanText(p.iface, 16), via: p.via === "awdl" ? "awdl" : "lan" })
+  }
+  var pin = on ? cleanPin(a.pin) : ""
+  var port = Math.floor(number(a.port))
+  var idle = Math.floor(number(a.idle_minutes))
+  return {
+    mode: on ? "on" : "off",
+    status: status,
+    name: cleanText(a.name, MAX_NAME),
+    awdl: on && a.awdl === true,
+    lan: on && a.lan === true,
+    port: port > 0 && port < 65536 ? port : 0,
+    pin: pin,
+    pinUntil: pin !== "" ? Math.max(0, number(a.pin_until)) : 0,
+    client: on ? normalizeAirplayClient(a.client) : null,
+    peers: peers,
+    since: on ? Math.max(0, number(a.since)) : 0,
+    idleMinutes: on && idle > 0 ? idle : 0,
+    idleUntil: on ? Math.max(0, number(a.idle_until)) : 0,
+    error: cleanText(a.error, 200)
+  }
+}
+
 // state.json (DAEMON-API.md section 1), or null when it is missing or not an object.
 function parseState(raw) {
   var obj
@@ -151,6 +210,7 @@ function parseState(raw) {
     error: cleanText(obj.error, 200),
     asks: asks,
     transfers: transfers,
+    airplay: normalizeAirplay(obj.airplay),
     updated: number(obj.updated)
   }
 }
@@ -168,12 +228,52 @@ function formatCountdown(seconds) {
   return m + ":" + (r < 10 ? "0" : "") + r
 }
 
+// What the AirPlay receiver row says. input: { airplay (parseState's, or null), desired (-1 follow the service, 0 off,
+// 1 on), nowSec, error (what the last `airplay on|off` said when it failed) }. Returns
+//   supported  false when the service has no AirPlay receiver (the row is not drawn)
+//   on         the switch
+//   view       unsupported | off | starting | ready | streaming
+//   where      both | awdl | lan | none: how senders can find us (peer-to-peer, the LAN), while on
+//   name       what senders see; client who is connecting or mirroring, "" when unknown; pin the code to type, "" when none
+//   pinLeft    whole seconds the code is good for (0 when the service gave no end)
+//   error      the failed command's message, else the one the service reports
+function airplayView(input) {
+  var i = input || {}
+  var ap = i.airplay
+  var none = { supported: false, on: false, view: "unsupported", where: "none", name: "", client: "", pin: "", pinLeft: 0, error: "" }
+  if (!ap) return none
+  var desired = i.desired === 0 || i.desired === 1 ? i.desired : -1
+  var on = desired === 1 || (desired !== 0 && ap.mode === "on")
+  var live = on && ap.mode === "on"
+  var view = !on ? "off" : (live ? ap.status : "starting")
+  var now = number(i.nowSec, 0)
+  var pin = live && ap.pin !== "" && !(ap.pinUntil > 0 && now >= ap.pinUntil) ? ap.pin : ""
+  var where = "none"
+  if (live && ap.awdl && ap.lan) where = "both"
+  else if (live && ap.awdl) where = "awdl"
+  else if (live && ap.lan) where = "lan"
+  var error = cleanText(i.error, 200)
+  if (error === "") error = ap.error
+  return {
+    supported: true,
+    on: on,
+    view: view,
+    where: where,
+    name: ap.name,
+    client: live && ap.client ? ap.client.name : "",
+    pin: pin,
+    pinLeft: pin !== "" && ap.pinUntil > 0 ? Math.max(0, Math.ceil(ap.pinUntil - now)) : 0,
+    error: error
+  }
+}
+
 // What the bar draws. input: { hasState, state, desired (-1 follow the daemon, 0 off, 1 receiving), seconds, sending,
-// scanning, sentFraction }. view is the icon's look, label the text beside it, attention the badge.
+// scanning, sentFraction, airplay (airplayView's) }. view is the icon's look, label the text beside it, attention the
+// badge, airplay the small mark that says the AirPlay receiver is on ("" | on | streaming).
 function barView(input) {
   var i = input || {}
   var st = i.state
-  if (!i.hasState || !st) return { view: "unavailable", label: "", attention: "" }
+  if (!i.hasState || !st) return { view: "unavailable", label: "", attention: "", airplay: "" }
 
   var receiving = i.desired === 1 || (i.desired !== 0 && st.mode === "receive" && (i.seconds > 0 || !(st.receiveUntil > 0)))
   var busy = st.busy
@@ -194,7 +294,8 @@ function barView(input) {
 
   // A busy radio during receive mode still counts down.
   if (receiving && label === "" && i.seconds > 0) label = formatCountdown(i.seconds)
-  return { view: view, label: label, attention: attention, receiving: receiving }
+  var air = i.airplay && i.airplay.supported && i.airplay.on ? (i.airplay.view === "streaming" ? "streaming" : "on") : ""
+  return { view: view, label: label, attention: attention, receiving: receiving, airplay: air }
 }
 
 function formatBytes(bytes, formatNumber) {
@@ -305,6 +406,11 @@ function sendArguments(files, deviceId, secs) {
   return args
 }
 
+// The command that takes the desktop to the workspace the AirPlay video window opens on (a Lua expression for Hyprland).
+function showAirplayArguments() {
+  return ["hyprctl", "dispatch", "hl.dsp.focus({ workspace = \"name:" + AIRPLAY_WORKSPACE + "\" })"]
+}
+
 // Where a row's "Show in folder" goes: the first saved file.
 function revealPath(transfer) {
   return transfer && transfer.saved && transfer.saved.length > 0 ? transfer.saved[0] : ""
@@ -316,6 +422,10 @@ if (typeof module !== "undefined") {
     cleanText: cleanText,
     cleanPath: cleanPath,
     parseState: parseState,
+    normalizeAirplay: normalizeAirplay,
+    cleanPin: cleanPin,
+    airplayView: airplayView,
+    showAirplayArguments: showAirplayArguments,
     secondsLeft: secondsLeft,
     formatCountdown: formatCountdown,
     barView: barView,

@@ -8,7 +8,7 @@ import "AirdropModel.js" as Model
 // properties and call the functions here, so a change in the service's interface is a change in this file.
 //
 //   state    /run/omarchy-airdrop/state.json, watched (the daemon rewrites it atomically on every change)
-//   actions  the `omarchy-airdrop` CLI: receive on|off, devices --json, send --json, accept, decline
+//   actions  the `omarchy-airdrop` CLI: receive on|off, airplay on|off, devices --json, send --json, accept, decline
 //
 // backend "stub" points both at tools/omarchy-airdrop-stub (no radio) for trying the widget without the service.
 Item {
@@ -48,6 +48,17 @@ Item {
   readonly property var transfers: snap.transfers
   property var hidden: ({})
 
+  // ---- the AirPlay receiver (UxPlay): the same switch-follows-the-click rule (-1 follow the service, 0 off, 1 on)
+  property int desiredAirplay: -1
+  property string airplayError: ""
+  property bool airplayWantOn: false
+  readonly property var airplayRaw: snap.airplay
+  readonly property bool airplaySupported: hasState && airplayRaw !== null
+  readonly property var airplayState: Model.airplayView({
+    airplay: hasState ? airplayRaw : null, desired: desiredAirplay, nowSec: nowSec, error: airplayError
+  })
+  readonly property bool airplayOn: airplayState.on
+
   // ---- devices found by the last scan
   property var devices: []
   property double devicesAt: 0
@@ -71,7 +82,7 @@ Item {
   // ---- what the bar and the panel show
   readonly property var barState: Model.barView({
     hasState: hasState, state: parsed, desired: desired, seconds: secondsLeft,
-    sending: sending, scanning: scanning, sentFraction: sendFraction
+    sending: sending, scanning: scanning, sentFraction: sendFraction, airplay: airplayState
   })
   readonly property bool busy: receiveProc.running
   property string actionError: ""
@@ -100,6 +111,24 @@ Item {
   }
 
   function toggleReceive() { setReceive(!receiving) }
+
+  // ---- AirPlay receiver (iPhones and Macs mirror their screen here)
+  function setAirplay(on) {
+    if (airplayProc.running || !airplaySupported) return
+    airplayError = ""
+    airplayWantOn = on
+    desiredAirplay = on ? 1 : 0
+    airplaySettleTimer.restart()
+    airplayProc.command = cli(["airplay", on ? "on" : "off"])
+    airplayProc.running = true
+  }
+
+  function toggleAirplay() { setAirplay(!airplayOn) }
+
+  // The mirror's window opens on its own workspace without taking you there: this goes there.
+  function showAirplay() {
+    Quickshell.execDetached(Model.showAirplayArguments())
+  }
 
   // ---- nearby devices
   function scan(secs) {
@@ -151,6 +180,13 @@ Item {
     return clean !== "" ? clean : t("error.failed")
   }
 
+  // "Could not start AirPlay: UxPlay is not installed" from the CLI's "failed: UxPlay is not installed".
+  function airplayFailure(code, text) {
+    var reason = describeError(code, text)
+    if (code === 3 || code === 127 || Model.cleanText(text, 160) === "") return reason
+    return t(airplayWantOn ? "airplay.startFailed" : "airplay.stopFailed").arg(reason.replace(/^failed:\s*/i, ""))
+  }
+
   function notify(headline, body, urgency) {
     var args = ["omarchy-notification-send", "-g", Model.glyph("send"), "-u", urgency || "low", headline]
     if (body) args.push(body)
@@ -159,12 +195,17 @@ Item {
 
   Component.onCompleted: refresh()
   // Devices found through one service say nothing about another.
-  onBackendChanged: { devices = []; devicesAt = 0; scanError = ""; actionError = "" }
+  onBackendChanged: { devices = []; devicesAt = 0; scanError = ""; actionError = ""; airplayError = ""; desiredAirplay = -1 }
   onPanelOpenChanged: if (panelOpen) refresh()
   // A new state answers the question the switch was waiting on.
   onParsedChanged: {
     if (desired === 1 && parsed && parsed.mode === "receive") desired = -1
     else if (desired === 0 && parsed && parsed.mode === "off") desired = -1
+    var ap = parsed ? parsed.airplay : null
+    if (desiredAirplay === 1 && ap && ap.mode === "on") desiredAirplay = -1
+    else if (desiredAirplay === 0 && ap && ap.mode === "off") desiredAirplay = -1
+    // Whatever the last try said no longer applies once the service is running it.
+    if (ap && ap.mode === "on" && !airplayProc.running) airplayError = ""
   }
 
   // The file is rewritten by replacement, which can drop the watch, and the daemon may start after the shell does.
@@ -179,8 +220,9 @@ Item {
   }
 
   Timer {
+    // The countdown, and the end of a code the sender has to type.
     interval: 1000
-    running: root.receiving || root.sending
+    running: root.receiving || root.sending || (root.airplayState.pin !== "" && root.airplayState.pinLeft > 0)
     repeat: true
     onTriggered: root.nowSec = Date.now() / 1000
   }
@@ -191,6 +233,13 @@ Item {
     onTriggered: root.desired = -1
   }
 
+  Timer {
+    // Starting UxPlay takes a few seconds, so the switch gets longer to hear back than Receive's.
+    id: airplaySettleTimer
+    interval: 15000
+    onTriggered: root.desiredAirplay = -1
+  }
+
   Process {
     id: receiveProc
     stdout: StdioCollector { id: receiveOut; waitForEnd: true }
@@ -199,6 +248,20 @@ Item {
       if (exitCode !== 0) {
         root.desired = -1
         root.actionError = root.describeError(exitCode, receiveErr.text !== "" ? receiveErr.text : receiveOut.text)
+      }
+      root.refresh()
+    }
+  }
+
+  Process {
+    // `airplay on` returns once UxPlay answers (a few seconds); a failure comes back as "failed: REASON" on stderr.
+    id: airplayProc
+    stdout: StdioCollector { id: airplayOut; waitForEnd: true }
+    stderr: StdioCollector { id: airplayErr; waitForEnd: true }
+    onExited: function(exitCode) {
+      if (exitCode !== 0) {
+        root.desiredAirplay = -1
+        root.airplayError = root.airplayFailure(exitCode, airplayErr.text !== "" ? airplayErr.text : airplayOut.text)
       }
       root.refresh()
     }

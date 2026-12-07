@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""edit-config.py: the three config edits of omarchy-airdrop-ui, each added and removed by one marked block.
+"""edit-config.py: the config edits of omarchy-airdrop-ui, each added and removed by one marked block.
 
   edit-config.py shell-json add|remove FILE          the bar entry {"id": "rolo.airdrop"}, before the clock
   edit-config.py menu add|remove FILE SNIPPET        rows in the Omarchy menu extension (JSONC)
-  edit-config.py bindings add|remove FILE SNIPPET    keys in the Hyprland Lua bindings
+  edit-config.py bindings add|remove FILE SNIPPET    keys in the Hyprland Lua bindings (block omarchy-airdrop-ui)
+  edit-config.py windows add|remove FILE SNIPPET     the AirPlay window rule, in the same Lua file (block omarchy-airdrop-ui-windows)
 
-Every command first copies FILE to FILE.pre-airdrop if that copy does not exist yet. A second `add` changes nothing.
-Prints one line saying what it did ("added", "removed", "unchanged"). Exit 1 on a file that would be left invalid.
+Every command first copies FILE to FILE.pre-airdrop if that copy does not exist yet. A second `add` changes nothing,
+and an `add` over a block from an older version of the snippet replaces that block. Prints one line saying what it did
+("added", "updated", "removed", "unchanged"). Exit 1 on a file that would be left invalid.
 """
 import json
 import os
@@ -110,24 +112,46 @@ def menu(action, path, snippet):
     return "added" if action == "add" else "removed"
 
 
-# ---------------------------------------------------------------- Lua bindings
-def bindings(action, path, snippet):
+# ---------------------------------------------------------------- Lua blocks (Hyprland bindings and window rules)
+def lua_block_re(mark):
+    # The block from its `-- >>> MARK` line to its `-- <<< MARK` line; "omarchy-airdrop-ui" is not "omarchy-airdrop-ui-windows".
+    end = r"(?![\w-])"
+    return re.compile(r"^-- >>> " + re.escape(mark) + end + r".*?^-- <<< " + re.escape(mark) + end + r"[^\n]*\n?", re.S | re.M)
+
+
+def lua_block(mark, action, path, snippet):
     text = open(path, encoding="utf-8").read() if os.path.exists(path) else ""
-    present = (">>> " + MARK) in text
+    found = lua_block_re(mark).search(text)
+    if found is None and re.search(r"(?m)^-- >>> " + re.escape(mark) + r"(?![\w-])", text):
+        raise ValueError("a block starts with '>>> %s' but never ends: fix it by hand first" % mark)
     if action == "add":
-        if present:
+        block = open(snippet, encoding="utf-8").read().rstrip("\n") + "\n"
+        if found is None:
+            new = text.rstrip("\n") + "\n\n" + block
+            result = "added"
+        elif found.group(0).rstrip("\n") == block.rstrip("\n"):
             return "unchanged"
-        block = open(snippet, encoding="utf-8").read().rstrip("\n")
-        new = text.rstrip("\n") + "\n\n" + block + "\n"
+        else:
+            new = text[:found.start()] + block + text[found.end():]
+            result = "updated"
     else:
-        if not present:
+        if found is None:
             return "unchanged"
-        new = re.sub(r"\n*--[ ]>>> " + MARK + r".*?--[ ]<<< " + MARK + r"[ \t]*\n", "\n", text, count=1, flags=re.S)
-        new = new.rstrip("\n") + "\n"
+        before, after = text[:found.start()].rstrip("\n"), text[found.end():].lstrip("\n")
+        new = before + "\n" + ("\n" + after if after.strip() else "")
+        result = "removed"
     if os.path.exists(path):
         backup(path)
     write_keep_mode(path, new)
-    return "added" if action == "add" else "removed"
+    return result
+
+
+def bindings(action, path, snippet):
+    return lua_block(MARK, action, path, snippet)
+
+
+def windows(action, path, snippet):
+    return lua_block(MARK + "-windows", action, path, snippet)
 
 
 def main(argv):
@@ -141,6 +165,8 @@ def main(argv):
             print(menu(action, path, argv[4] if action == "add" else None))
         elif kind == "bindings":
             print(bindings(action, path, argv[4] if action == "add" else None))
+        elif kind == "windows":
+            print(windows(action, path, argv[4] if action == "add" else None))
         else:
             raise IndexError
     except IndexError:

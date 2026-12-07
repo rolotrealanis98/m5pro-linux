@@ -5,7 +5,8 @@ import qs.Commons as Commons
 
 // The AirDrop mark, drawn natively so it takes the theme's colours and stays sharp at any bar size: a dot inside two
 // rings that are open at the bottom. While something moves, a wave runs through the three parts: outward when
-// sending, inward when receiving, and slower while scanning.
+// sending, inward when receiving, and slower while scanning. A small triangle in the bottom corner (the AirPlay mark)
+// says the AirPlay receiver is on; it breathes while a device is mirroring.
 Item {
   id: root
 
@@ -15,6 +16,8 @@ Item {
   property string look: "off"
   // "" | ask | error
   property string badge: ""
+  // "" | on | streaming
+  property string airplay: ""
   property color badgeColor: Commons.Color.urgent
   property color badgeRing: Commons.Color.background
 
@@ -111,6 +114,40 @@ Item {
     radius: height / 2
     color: root.color
     rotation: -45
+  }
+
+  Shape {
+    id: airplayMark
+    visible: root.airplay !== ""
+    anchors.right: parent.right
+    anchors.bottom: parent.bottom
+    anchors.rightMargin: -root.iconSize * 0.06
+    anchors.bottomMargin: -root.iconSize * 0.06
+    width: Math.max(6, root.iconSize * 0.54)
+    height: Math.max(5, root.iconSize * 0.44)
+    antialiasing: true
+    preferredRendererType: Shape.CurveRenderer
+    opacity: 1
+
+    SequentialAnimation on opacity {
+      running: root.airplay === "streaming" && !Style.reduceMotion && airplayMark.visible
+      loops: Animation.Infinite
+      onRunningChanged: if (!running) airplayMark.opacity = 1
+      NumberAnimation { to: 0.45; duration: 900; easing.type: Easing.InOutSine }
+      NumberAnimation { to: 1; duration: 900; easing.type: Easing.InOutSine }
+    }
+
+    ShapePath {
+      strokeWidth: 1
+      strokeColor: root.badgeRing
+      fillColor: Commons.Color.accent
+      joinStyle: ShapePath.RoundJoin
+      startX: airplayMark.width / 2
+      startY: 0.5
+      PathLine { x: airplayMark.width - 0.5; y: airplayMark.height - 0.5 }
+      PathLine { x: 0.5; y: airplayMark.height - 0.5 }
+      PathLine { x: airplayMark.width / 2; y: 0.5 }
+    }
   }
 
   Rectangle {

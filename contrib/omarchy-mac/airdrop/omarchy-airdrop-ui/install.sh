@@ -2,7 +2,7 @@
 # install.sh - put the AirDrop desktop integrations on the MacBook (or take them off), as root, from this checkout.
 #   sudo contrib/omarchy-mac/airdrop/omarchy-airdrop-ui/install.sh --user NAME [--remove] [--no-reload] [--dry-run]
 # Lays home/ over the user's home with install-item.sh (the rolo.airdrop plugin, the omarchy-airdrop-* helpers), then
-# runs configure.sh: the bar entry in shell.json, the menu rows, the keys. Every edited file is copied to
+# runs configure.sh: the bar entry in shell.json, the menu rows, the keys and the AirPlay window rule. Every edited file is copied to
 # FILE.pre-airdrop first. --remove undoes the edits and removes the files. Needs the AirDrop service
 # (../omarchy-airdrop) for anything to do; without it the widget shows "service not running".
 set -euo pipefail

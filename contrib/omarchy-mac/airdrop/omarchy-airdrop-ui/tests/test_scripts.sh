@@ -45,6 +45,8 @@ echo "capture: $*" >>"$FAKE_LOG"
 [ "${FAKE_SHOT:-1}" = 1 ] && { sleep 0.3; printf 'PNG' >"$OMASNAP_SCREENSHOT_DIR/screenshot-test.png"; }
 exit 0
 F
+# the real CLI's name, for the Hyprland key that runs `omarchy-airdrop airplay toggle` by itself
+printf '#!/bin/sh\nexec python3 "%s" "$@"\n' "$STUB" >"$S/bin/omarchy-airdrop"
 chmod +x "$S/bin/"*
 export FAKE_LOG=$LOG FAKE_CLIP=$S/clip
 
@@ -136,6 +138,41 @@ check "screenshot: dismissed sends nothing" bash -c "test $rc = 0 && ! grep -q '
 reset; printf 'PNG' >"$S/shots/old.png"; sleep 1; printf 'PNG' >"$S/shots/newer.png"
 omarchy-airdrop-screenshot --last; check "screenshot --last: the newest" bash -c "grep -o 'sendFiles .*' $LOG | sed 's/^sendFiles //' | jq -e '.[0] | endswith(\"newer.png\")' >/dev/null"
 check "screenshot: bad mode" bash -c "! omarchy-airdrop-screenshot sideways 2>/dev/null"
+
+# ---- AirPlay receiver (stub) and the key that toggles it
+CLI=($OMARCHY_AIRDROP_CLI)
+ap_get() { "${CLI[@]}" airplay status --json | jq -r "$1"; }
+reset
+check "airplay: starts off" test "$(ap_get .mode)" = off
+check "airplay: on" bash -c "${CLI[*]} airplay on >/dev/null"
+check "airplay: on means ready, advertised, with a port" test "$(ap_get '[.mode, .status, .awdl, .lan, .port] | join(" ")')" = "on ready true true 7000"
+check "airplay: the state file carries it" test "$("${CLI[@]}" status --json | jq -r .airplay.mode)" = on
+check "airplay: status text" bash -c "${CLI[*]} airplay status | head -n1 | grep -q 'ready as'"
+"${CLI[@]}" airplay toggle >/dev/null
+check "airplay: toggle turns it off" test "$(ap_get .mode)" = off
+check "airplay: on --json" bash -c "${CLI[*]} airplay on --json | jq -e '.ok == true and .state.airplay.mode == \"on\"' >/dev/null"
+"${CLI[@]}" demo-airplay-pin 1234
+check "airplay: a sender's code" test "$(ap_get '.pin + " " + .client.name')" = "1234 Demo iPhone"
+"${CLI[@]}" demo-airplay-stream
+check "airplay: mirroring" test "$(ap_get '.status + " " + (.peers | length | tostring) + " " + (.pin | tostring)')" = "streaming 1 null"
+"${CLI[@]}" demo-airplay-ready
+check "airplay: back to ready" test "$(ap_get .status)" = ready
+"${CLI[@]}" airplay off >/dev/null
+check "airplay: off" test "$(ap_get .mode)" = off
+"${CLI[@]}" airplay sideways 2>/dev/null; rc=$?
+check "airplay: bad argument -> 2" test $rc = 2
+KEY=$(sed -n "s/^o.bind(\"SUPER + CTRL + ALT + P\".*, '\(.*\)')\$/\1/p" "$HERE/snippets/bindings-airdrop-ui.lua")
+check "airplay key: the command is in the snippet" test -n "$KEY"
+sh -c "$KEY"
+check "airplay key: runs the toggle" test "$(ap_get .mode)" = on
+sh -c "$KEY"
+check "airplay key: toggles it off again" test "$(ap_get .mode)" = off
+reset
+"${CLI[@]}" demo-airplay-fail
+sh -c "$KEY"
+check "airplay key: a failed start is said, not swallowed" has "notify: -u normal AirPlay receiver failed: UxPlay is not installed"
+check "airplay: a failed start leaves it off, with the reason" test "$(ap_get '.mode + " " + .error')" = "off UxPlay is not installed"
+"${CLI[@]}" demo-reset
 
 echo
 [ $fail = 0 ] && echo "all passed" || { echo "FAILED"; exit 1; }
