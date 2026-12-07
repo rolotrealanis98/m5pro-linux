@@ -1,0 +1,7 @@
+{
+  "folio": 1,
+  "requires": ["omarchy-airdrop"],
+  "actions": [
+    { "id": "send", "label": "AirDrop", "menu": "share", "command": ["./send"], "busy": "Sending %1 with AirDrop…" }
+  ]
+}

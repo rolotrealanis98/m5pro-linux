@@ -1,0 +1,14 @@
+#!/bin/bash
+# omarchy-airdrop-show-in-folder: show a file in the file manager (Folio), with the file selected where the
+# manager supports it. Falls back to opening the folder.
+#   omarchy-airdrop-show-in-folder PATH
+set -uo pipefail
+path=${1:-}
+[[ -n $path && -e $path ]] || { echo "usage: omarchy-airdrop-show-in-folder PATH" >&2; exit 2; }
+path=$(realpath -- "$path")
+uri="file://$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1]))' "$path")"
+if busctl --user --timeout=3s call org.freedesktop.FileManager1 /org/freedesktop/FileManager1 \
+     org.freedesktop.FileManager1 ShowItems ass 1 "$uri" "" >/dev/null 2>&1; then
+  exit 0
+fi
+exec uwsm-app -- xdg-open "$(dirname -- "$path")"

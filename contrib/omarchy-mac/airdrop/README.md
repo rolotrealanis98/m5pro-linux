@@ -5,7 +5,9 @@ AirDrop on the J716s, using the N1's own firmware AWDL. The research, ranked opt
 
 - Scope: `t6050`. Status: experimental (built, not booted). Upstream: aurora-silicon/linux (centauri), later an Owly radio backend
   (t4t5/owly `owly-radio::Backend`) and the Omdrop Omarchy plugin for the UI.
-- `aci-probe.py`: talks to the firmware's AWDL (interface 1) and NAN (interface 2) through the centauri debugfs probe.
+- `omarchy-airdrop/` (airdrop-14): the AirDrop service for daily use (daemon, CLI, prompts, menu rows, Folio action,
+  system config), installed on the MacBook; see its README. It replaces the airdrop-13 test scripts and OpenDrop.
+- `aci-probe.py` (updated to the airdrop-13 version: `--metric`, `template`, the `minht` set): talks to the firmware's AWDL (interface 1) and NAN (interface 2) through the centauri debugfs probe.
   - `caps` works on any centauri kernel and is read-only. It decodes the firmware's AWDL defaults, which are already in the station's
     system capabilities reply.
   - Everything else needs kernel branch `j716s-airdrop-aci` (commit `8b3e07c68dbf`, on j716s-touchid), plus

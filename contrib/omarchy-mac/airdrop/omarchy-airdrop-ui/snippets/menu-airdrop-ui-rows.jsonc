@@ -1,0 +1,9 @@
+  // >>> omarchy-airdrop-ui (m5pro-linux contrib/omarchy-mac/airdrop/omarchy-airdrop-ui): more AirDrop rows in the
+  // service's Trigger > AirDrop menu, and AirDrop in Trigger > Share and Trigger > Capture. Remove the block to undo.
+  "trigger.airdrop.panel": {"icon":"󰀂","label":"AirDrop: panel","description":"Open the AirDrop panel: receive timer, nearby devices, recent transfers","action":"omarchy-shell rolo.airdrop toggle"},
+  "trigger.airdrop.clipboard": {"icon":"󰆏","label":"AirDrop: clipboard","description":"Send the clipboard: copied files, an image, a link or text","action":"omarchy-airdrop-clipboard"},
+  "trigger.airdrop.screenshot": {"icon":"󰋩","label":"AirDrop: capture","description":"Screenshot: take one, then pick the device to send it to","action":"omarchy-airdrop-screenshot"},
+  "trigger.airdrop.last-screenshot": {"icon":"󰋩","label":"AirDrop: last shot","description":"Send the newest saved screenshot","action":"omarchy-airdrop-screenshot --last"},
+  "trigger.share.airdrop": {"icon":"󰀂","label":"AirDrop","description":"Send to and receive from iPhones and Macs","when":"command -v omarchy-airdrop >/dev/null","target":"trigger.airdrop"},
+  "trigger.capture.airdrop": {"icon":"󰒊","label":"Screenshot to AirDrop","when":"command -v omarchy-airdrop >/dev/null","action":"omarchy-airdrop-screenshot"}
+  // <<< omarchy-airdrop-ui

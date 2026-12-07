@@ -1,0 +1,82 @@
+#!/bin/bash
+# omarchy-airdrop-send: send files with AirDrop, choosing the device in the AirDrop panel.
+#
+#   omarchy-airdrop-send FILE...              open the AirDrop panel on "Send FILE to...", pick a device there
+#   omarchy-airdrop-send --menu FILE...       pick the device in the Omarchy menu instead of the panel
+#   omarchy-airdrop-send --to NAME|ID FILE... send at once, no picker
+#
+# The panel is the rolo.airdrop shell plugin; when it is not loaded the Omarchy menu is the picker. Every other
+# AirDrop share action (clipboard, screenshot, file manager) ends here. Exit: 0 sent or handed to the panel,
+# 1 failed, 2 usage, 3 AirDrop not installed or not running.
+set -uo pipefail
+
+AIRDROP=(${OMARCHY_AIRDROP_CLI:-omarchy-airdrop})
+GLYPH_SEND=$'\xf3\xb0\x92\x8a'
+
+usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//' >&2; }
+
+notify() {  # headline [body] [urgency]
+  omarchy-notification-send -g "$GLYPH_SEND" -u "${3:-normal}" "$1" ${2:+"$2"} 2>/dev/null || true
+}
+
+to="" menu=0 files=()
+while (($#)); do
+  case $1 in
+    --to) to=${2:-}; shift 2 || exit 2 ;;
+    --menu) menu=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; files+=("$@"); break ;;
+    -*) usage; exit 2 ;;
+    *) files+=("$1"); shift ;;
+  esac
+done
+((${#files[@]})) || { usage; exit 2; }
+
+command -v "${AIRDROP[0]}" >/dev/null 2>&1 || { notify "AirDrop is not installed" "omarchy-airdrop was not found." critical; exit 3; }
+
+abs=()
+for f in "${files[@]}"; do
+  f=${f#file://}
+  if [[ -f $f && -r $f ]]; then abs+=("$(realpath -- "$f")")
+  else notify "AirDrop: not a file" "$f"; exit 1; fi
+done
+
+# Send to one device and say how it went. $1 device id, $2 its name.
+send_now() {
+  local out rc final err
+  out=$("${AIRDROP[@]}" send "${abs[@]}" --to "$1" --json 2>/dev/null); rc=$?
+  final=$(tail -n1 <<<"$out")
+  if ((rc == 0)) && [[ $(jq -r '.ok // false' <<<"$final" 2>/dev/null) == true ]]; then
+    notify "AirDrop: sent" "Sent to $2" low
+    return 0
+  fi
+  err=$(jq -r '.error // empty' <<<"$final" 2>/dev/null)
+  if ((rc == 3)); then notify "AirDrop is not running" "Start omarchy-airdropd." critical; return 3; fi
+  notify "AirDrop: not sent" "${err:-It did not work.}"
+  return 1
+}
+
+if [[ -n $to ]]; then
+  send_now "$to" "$to"
+  exit $?
+fi
+
+if ((!menu)); then
+  json=$(printf '%s\n' "${abs[@]}" | jq -R . | jq -sc .)
+  if [[ $(omarchy-shell rolo.airdrop sendFiles "$json" 2>/dev/null) == ok ]]; then exit 0; fi
+fi
+
+# The Omarchy menu as the picker: one row per device found.
+devices=$("${AIRDROP[@]}" devices --secs 8 --json 2>/dev/null); rc=$?
+((rc == 3)) && { notify "AirDrop is not running" "Start omarchy-airdropd." critical; exit 3; }
+((rc == 0)) || { notify "AirDrop: could not look for devices"; exit 1; }
+[[ $(jq 'length' <<<"$devices" 2>/dev/null) -gt 0 ]] || { notify "AirDrop: no devices found" "Open AirDrop on the other device and choose Everyone."; exit 1; }
+
+rows=$(jq -r '.[] | [((if .kind == "iphone" then 983324 elif .kind == "ipad" then 984310 elif .kind == "mac" then 983842 else 983043 end) | [.] | implode), .name, (.kind // "")] | join("\t")' <<<"$devices")
+choice=$(printf '%s\n' "$rows" | omarchy-menu-select "Send ${#abs[@]} file(s) with AirDrop" -- --width 420) || exit 0
+[[ -n $choice ]] || exit 0
+name=${choice%%$'\t'*}
+kind=${choice#*$'\t'}; [[ $kind == "$choice" ]] && kind=""
+id=$(jq -r --arg n "$name" --arg k "$kind" '[.[] | select(.name == $n and ((.kind // "") == $k or $k == ""))][0].id // empty' <<<"$devices")
+[[ -n $id ]] || { notify "AirDrop: that device is gone"; exit 1; }
+send_now "$id" "$name"

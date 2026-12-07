@@ -1,0 +1,8 @@
+#!/bin/sh
+# omarchy-airdrop: Share > AirDrop in Files. The transfer runs on its own (it waits for the receiver to accept, which
+# can take a minute); its progress and result come as notifications.
+if ! systemd-run --user --quiet --collect --unit="omarchy-airdrop-send-$$" omarchy-airdrop pick-send -- "$@" 2>/dev/null; then
+  echo '{"error": "AirDrop is not installed or not running."}'
+  exit 1
+fi
+echo '{"notice": "AirDrop: looking for devices…"}'

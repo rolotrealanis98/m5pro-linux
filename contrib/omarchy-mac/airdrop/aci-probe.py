@@ -15,7 +15,7 @@ kernel refuses every command on interface 0 except read-only queries.
   aci-probe.py configure MAC          AciConfigureInterface on interface 1 (AWDL) with MAC
   aci-probe.py start                  AciStartInterface on interface 1 with the firmware's own
                                       defaults echoed back (macOS's layout: 5-byte prefix + TLVs)
-  aci-probe.py start --full [--seq none|default|149|6+149] [--mac MAC]
+  aci-probe.py start --full [--seq none|default|149|6+149] [--mac MAC] [--metric N]
                        [--ff04 fw|fwraw|air|none] [--skip TAG,TAG] [--ext]
                        [--caps FILE] [--dry-run] [--force]
                                       the blocks macOS's startAwdlInterface sends, in its order:
@@ -30,12 +30,45 @@ kernel refuses every command on interface 0 except read-only queries.
                                       values (the firmware refuses it: flag 0x800, encoding 3);
                                       "none" leaves it out. --ext adds an 11-byte ff20 of zeros
                                       (the firmware then ignores ff12). --skip leaves out tags.
+                                      --metric N: our election self metric in ff05 (value bytes
+                                      15-18, le32), as macOS's setAWDL_ELECTION_METRIC; macOS's
+                                      default is 65, the firmware's own default 0x500 makes it
+                                      win every election (airdrop-11).
                                       Before sending, the payload is checked against the
                                       firmware's TLV rules (fw_check); a payload the firmware
                                       would refuse with status 347 is not sent unless --force.
                                       --caps FILE builds from a saved GetSystemCaps reply (e.g.
                                       debugfs system_caps) instead of asking the firmware;
                                       --dry-run prints the payload and the check, sends nothing.
+                                      --psf SET / --mif SET (airdrop-12): fill fe02 / fe03, the
+                                      extra air TLVs the firmware appends to its PSF / MIF (see
+                                      "template"); default none (empty, as before).
+  aci-probe.py template [--psf SET] [--mif SET] [--dps mac|owl] [--mac MAC] [--metric N]
+                        [--elect MASTER,SYNC,DIST,MMETRIC] [--name HOST] [--bssid MAC] [--chan N]
+                        [--version 0xa2] [--cc US] [--social 0x1] [--dps-flags N] [--dps-ext N]
+                        [--dry-run]
+                                      airdrop-12: AciSetInterfaceConfiguration (12) on interface 1
+                                      with fe02 (PSF extra TLVs, <= 0x180 bytes), then fe03 (MIF,
+                                      <= 0x500): what macOS's IO80211AWDLPeerManager::
+                                      updateSyncFrameTemplate / buildMasterIndicationTemplate hand
+                                      the firmware (ACIAwdlAdapter::setAWDL_SYNC_FRAME_TEMPLATE ->
+                                      fe02, setAWDL_OOB_REQUEST -> fe03, one TLV per command, no
+                                      prefix). The firmware builds sync (4), election v1 (5) and
+                                      the channel sequence (0x12) itself; everything else a peer
+                                      needs comes from these. SET (psf / mif):
+                                        mac   macOS's order: [06 service params], 18 election v2,
+                                              0c data path state, 07 HT caps, 11 VHT element,
+                                              [10 arpa: mif], 15 version (default)
+                                        owl   SEEMOO OWL's full action frame minus what the firmware
+                                              builds: 18, 06, [07 short, 10 arpa: mif], 0c, 15
+                                        min   0c and 15 only
+                                        minht 0c, 07 HT caps, 11 VHT, 15 (airdrop-13)
+                                        none  empty
+                                      --dps: the data path state layout (mac: macOS's 47-byte
+                                      legacy payload; owl: OWL's 15 bytes, flags 0x8f24). Election
+                                      v2 comes from debugfs "awdl" (the kernel's host election:
+                                      parent, master, its distance and metric) unless --elect.
+                                      --dry-run prints and decodes the TLVs, sends nothing.
   aci-probe.py ifstatus | ifconfig    AciGetInterfaceStatus / AciGetInterfaceConfiguration on 1
   aci-probe.py stop                   AciStopInterface on interface 1
   aci-probe.py events                 the last 32 firmware events (aci_events)
@@ -136,6 +169,234 @@ def sync_params(mac, seq, slots):
                        0, 0)                    # next AW seq, AP alignment
     assert len(head) == 33
     return head + seq
+
+
+# --- airdrop-12: the air TLVs macOS adds to our PSF (fe02) and MIF (fe03) ---------------------------
+# Sources (macOS 27.3 IO80211 DriverKit, /Volumes/m5pro/bench/airdrop/datapath/io80211.dis):
+# updateSyncFrameTemplate (0x1806f4790) builds, in this order: buildServiceParamTlv (06), buildAWDL-
+# ElectionParamsVer2 (18), buildAwdlDataPathStateTlv (0c), buildEnhDataRateTlv (07), [ranging, RTG],
+# the VHT element in an IEEE80211 container (11), buildAWDLVersionTlv (15), [sync tree 14, NAN sync,
+# preferred channel]. buildMasterIndicationTemplate (MIF) adds the HT/VHT/version/service TLVs and
+# the service descriptors' data (arpa 10, service responses 02). Air TLV = u8 type, le16 length.
+AIR = {0x02: "service response", 0x04: "sync params", 0x05: "election", 0x06: "service params",
+       0x07: "HT caps (EDR)", 0x0C: "data path state", 0x10: "arpa", 0x11: "802.11 IE container",
+       0x12: "channel sequence", 0x13: "social channel list", 0x14: "sync tree", 0x15: "version",
+       0x18: "election v2"}
+FE02_MAX, FE03_MAX = 0x180, 0x500
+# The N1's own VHT capabilities element (station GetSystemCaps tag 191, mbp-system-caps.txt)
+OUR_VHT = bytes.fromhex("bf0c76f0b113faff0000faff0020")
+
+
+def air(t, v):
+    return struct.pack("<BH", t, len(v)) + bytes(v)
+
+
+def macb(s):
+    b = bytes.fromhex(s.replace(":", ""))
+    if len(b) != 6:
+        die(f"not a MAC: {s}")
+    return b
+
+
+def tlv_service_params():
+    """06: 3 unknown bytes, le16 SUI, le32 bitmask, no values (buildServiceParamTlv with nothing
+    registered; OWL's form)."""
+    return air(0x06, bytes(3) + struct.pack("<HI", 0, 0))
+
+
+def tlv_election_v2(c):
+    """18 (40 bytes): master, sync (our parent), le32 master counter, distance, master metric, self
+    metric, unknown, reserved 0, self counter (buildAWDLElectionParamsVer2; OWL's struct)."""
+    return air(0x18, c["master"] + c["sync"] + struct.pack(
+        "<7I", c["mcounter"], c["distance"], c["mmetric"], c["metric"], 0, 0, 0))
+
+
+def tlv_dps_mac(c):
+    """0c, macOS's legacy payload (fillLegacyDataPathPayload + buildAwdlDataPathStateTlv): 47 bytes
+    whatever the flags; the receiver (getUnicastOptionsFromDataPathTLV) walks the fields by flag:
+    0x100 country (3), 0x200 social channel map (2), 0x1 infra BSSID + channel (8), 0x2 our AWDL
+    address (6), then (TLV offsets) 0x18 le16 4, 0x1a le32 unicast options, 0x1e le16 extension
+    flags, 0x20 le16, 0x22 le32 master counter, 0x26 le32 ms, 0x2a le32 AW sequence, 0x2e le32."""
+    v = struct.pack("<H", c["dps_flags"]) + c["cc"] + struct.pack("<H", c["social"])
+    v += c["bssid"] + struct.pack("<H", c["chan"]) + c["mac"]
+    v += struct.pack("<HIHHIIII", 4, 0, c["dps_ext"], 0, c["mcounter"], 0, 0, 0)
+    assert len(v) == 47, len(v)
+    return air(0x0C, v)
+
+
+def tlv_dps_owl(c):
+    """0c, OWL's awdl_init_data_path_state_tlv: flags 0x8f24, country, social map, AWDL address,
+    extension flags 0 (15 bytes)."""
+    return air(0x0C, struct.pack("<H", 0x8F24) + c["cc"] + struct.pack("<H", c["social"])
+               + c["mac"] + struct.pack("<H", 0))
+
+
+def tlv_ht_mac():
+    """07 (28 bytes): le16 0, then the HT capabilities element body (buildEnhDataRateTlv copies
+    getHtCapabilities()+2). Cap info 0x006f (LDPC, 40 MHz, SM PS off, SGI 20/40: the peers'
+    value), A-MPDU 0x1f, RX MCS 0-15 (two streams, as our VHT map)."""
+    mcs = bytes([0xFF, 0xFF]) + bytes(14)
+    return air(0x07, struct.pack("<HHB", 0, 0x006F, 0x1F) + mcs + bytes(2 + 4 + 1))
+
+
+def tlv_ht_owl():
+    """07, OWL's 8-byte form: le16 0, HT caps 0x11ce, A-MPDU 0x1b, RX MCS 0xff, le16 0."""
+    return air(0x07, struct.pack("<HHBBH", 0, 0x11CE, 0x1B, 0xFF, 0))
+
+
+def tlv_vht():
+    """11: an 802.11 element container holding our VHT capabilities element (14 bytes)."""
+    return air(0x11, OUR_VHT)
+
+
+def tlv_arpa(name):
+    """10: flags 3, name length, the host label, then 0xc00c (".local", DNS compression; OWL)."""
+    n = name.encode()[:63]
+    return air(0x10, bytes([3, len(n)]) + n + struct.pack(">H", 0xC00C))
+
+
+def tlv_version(c):
+    """15: version (macOS 27.3 sends 0xa2), device class (1 macOS)."""
+    return air(0x15, bytes([c["version"], 1]))
+
+
+def build_template(kind, which, c):
+    """The fe02 (kind "psf") or fe03 ("mif") value for set @which."""
+    if which == "none":
+        return b""
+    dps = tlv_dps_mac(c) if c["dps"] == "mac" else tlv_dps_owl(c)
+    if which == "min":
+        return dps + tlv_version(c)
+    if which == "minht":
+        # airdrop-13: min + HT caps (07) + VHT (11): a macOS peer caches us only with HT or VHT
+        # ("Ignoring cache request for <us> ... have HTorVHT:0" in the Studio's AppleBCMWLAN log)
+        return dps + tlv_ht_mac() + tlv_vht() + tlv_version(c)
+    if which == "mac":
+        out = tlv_service_params() if kind == "psf" else b""
+        out += tlv_election_v2(c) + dps + tlv_ht_mac() + tlv_vht()
+        if kind == "mif":
+            out += tlv_arpa(c["name"])
+        out += tlv_version(c)
+        if kind == "mif":
+            out += tlv_service_params()
+        return out
+    if which == "owl":
+        out = tlv_election_v2(c) + tlv_service_params()
+        if kind == "mif":
+            out += tlv_ht_owl() + tlv_arpa(c["name"])
+        return out + dps + tlv_version(c)
+    die(f"--{kind} mac|owl|min|minht|none")
+
+
+def air_decode(buf):
+    """One line per air TLV; raises on a malformed area (lengths must add up exactly)."""
+    pos, out = 0, []
+    while pos < len(buf):
+        if pos + 3 > len(buf):
+            raise ValueError(f"{len(buf) - pos} stray bytes at {pos}")
+        t, n = struct.unpack_from("<BH", buf, pos)
+        if pos + 3 + n > len(buf):
+            raise ValueError(f"TLV {t:#04x} at {pos}: length {n} runs past the end")
+        out.append(f"    {t:#04x} {AIR.get(t, '?'):20s} {n:3d}  {buf[pos + 3:pos + 3 + n].hex()}")
+        pos += 3 + n
+    return out
+
+
+def awdl_debugfs_election(text, mac):
+    """Our election state from debugfs "awdl" (the kernel's host election): the parent we follow,
+    its master, distance and metric. Not synced: we are our own master."""
+    import re
+    m = re.search(r"^sync: .* parent ([0-9a-f:]{17}) master ([0-9a-f:]{17})", text, re.M)
+    if not m or m.group(1) == "00:00:00:00:00:00":
+        return None
+    parent = m.group(1)
+    p = re.search(r"^peer " + re.escape(parent) + r":.*\n\s+sync .* master ([0-9a-f:]{17}) "
+                  r"distance (\d+) metric (\d+)", text, re.M)
+    if not p:
+        return None
+    return {"master": macb(p.group(1)), "sync": macb(parent), "distance": int(p.group(2)) + 1,
+            "mmetric": int(p.group(3))}
+
+
+def infra_link():
+    """wlan0's BSSID and the data path state's infra channel (0 on 6 GHz, as macOS)."""
+    import subprocess
+    try:
+        out = subprocess.run(["iw", "dev", "wlan0", "link"], capture_output=True, text=True,
+                             timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return bytes(6), 0
+    bssid, chan = bytes(6), 0
+    for line in out.splitlines():
+        w = line.split()
+        if line.startswith("Connected to") and len(w) > 2:
+            bssid = macb(w[2])
+        elif w[:1] == ["freq:"]:
+            f = int(float(w[1]))
+            chan = 0 if f >= 5925 else (f - 2407) // 5 if f < 2484 else 14 if f == 2484 else (f - 5000) // 5
+    return bssid, chan
+
+
+def template_ctx(args, opt):
+    """Everything the builders need, from the options, debugfs and wlan0."""
+    import socket as _socket
+    mac = macb(opt("--mac", "02:00:00:00:00:01"))
+    metric = int(opt("--metric", "65"), 0)
+    c = {"mac": mac, "metric": metric, "mcounter": 0, "master": mac, "sync": mac, "distance": 0,
+         "mmetric": metric, "version": int(opt("--version", "0xa2"), 0),
+         "cc": (opt("--cc", "US").encode() + b"\0\0\0")[:3],
+         "social": int(opt("--social", "0x1"), 0), "dps": opt("--dps", "mac"),
+         "dps_flags": int(opt("--dps-flags", "0x8b03"), 0),
+         "dps_ext": int(opt("--dps-ext", "0x0925"), 0),
+         "name": opt("--name", _socket.gethostname().split(".")[0] or "linux")}
+    if c["dps"] not in ("mac", "owl"):
+        die("--dps mac|owl")
+    if "--elect" in args:
+        f = opt("--elect", "").split(",")
+        if len(f) != 4:
+            die("--elect MASTER,SYNC,DIST,MMETRIC")
+        c.update(master=macb(f[0]), sync=macb(f[1]), distance=int(f[2]), mmetric=int(f[3], 0))
+        c["elect_from"] = "--elect"
+    else:
+        try:
+            e = awdl_debugfs_election(open(f"{DBG}/awdl").read(), mac)
+        except OSError:
+            e = None
+        if e:
+            c.update(e)
+        c["elect_from"] = "debugfs awdl (host election)" if e else "self (not synced)"
+    if "--bssid" in args:
+        c["bssid"], c["chan"] = macb(opt("--bssid", "")), int(opt("--chan", "0"), 0)
+    else:
+        c["bssid"], c["chan"] = infra_link()
+    return c
+
+
+def template_report(psf, mif, c):
+    print(f"template: fe02/{len(psf)} (max {FE02_MAX}), fe03/{len(mif)} (max {FE03_MAX}); "
+          + (f"dps mac flags {c['dps_flags']:#06x} ext {c['dps_ext']:#06x}" if c["dps"] == "mac"
+             else "dps owl flags 0x8f24 ext 0")
+          + f"; version {c['version']:#04x}; election v2 from {c['elect_from']}: master {c['master'].hex(':')} "
+          f"sync {c['sync'].hex(':')} distance {c['distance']} metric {c['mmetric']}/{c['metric']}; "
+          f"infra {c['bssid'].hex(':')} ch {c['chan']}; arpa {c['name']}")
+    for name, buf, lim in (("fe02 PSF", psf, FE02_MAX), ("fe03 MIF", mif, FE03_MAX)):
+        if len(buf) > lim:
+            die(f"{name}: {len(buf)} bytes, the firmware takes at most {lim} (status 347)")
+        try:
+            lines = air_decode(buf)
+        except ValueError as e:
+            die(f"{name}: malformed: {e}")
+        print(f"  {name}: " + (" ".join(f"{t:#04x}" for t in air_types(buf)) or "empty"))
+        for line in lines:
+            print(line)
+
+
+def air_types(buf):
+    pos, out = 0, []
+    while pos + 3 <= len(buf):
+        out.append(buf[pos])
+        pos += 3 + struct.unpack_from("<H", buf, pos + 1)[0]
+    return out
 
 
 # The N1 firmware's rules for the AWDL TLVs of AciStartInterface and AciSetInterfaceConfiguration,
@@ -356,9 +617,19 @@ def main(argv):
         else:
             die("--ff04 fw|fwraw|air|none")
         skip = {int(t, 16) for t in opt("--skip", "").split(",") if t}
-        blocks = [(0xFE08, have[0xFE08][:3]), (0xFF05, have[0xFF05][:19]),
+        ff05 = bytearray(have[0xFF05][:19])
+        if "--metric" in args:
+            ff05[15:19] = struct.pack("<I", int(opt("--metric", "65"), 0))
+        blocks = [(0xFE08, have[0xFE08][:3]), (0xFF05, bytes(ff05)),
                   (0xFE00, have[0xFE00][:43]), (0xFE01, have[0xFE01][:20]),
                   (0xFE02, have.get(0xFE02, b"")), (0xFE03, have.get(0xFE03, b""))]
+        if "--psf" in args or "--mif" in args:
+            # airdrop-12: our PSF/MIF extra TLVs, as macOS's start carries its stored templates
+            ctx = template_ctx(args, opt)
+            psf = build_template("psf", opt("--psf", "none"), ctx)
+            mif = build_template("mif", opt("--mif", "none"), ctx)
+            template_report(psf, mif, ctx)
+            blocks[4], blocks[5] = (0xFE02, psf), (0xFE03, mif)
         if sync is not None:
             blocks.append((0xFF04, sync))
         if seq is not None:
@@ -370,7 +641,8 @@ def main(argv):
         for tag, val in blocks:
             payload += struct.pack("<HH", tag, len(val)) + val
         print("start --full: " + ", ".join(f"{t:#06x}/{len(v)}" for t, v in blocks)
-              + f"; ff04 {ff04}; sequence {mode}"
+              + f"; ff04 {ff04}; sequence {mode}; self metric "
+              + str(struct.unpack_from("<I", ff05, 15)[0])
               + (": " + " ".join(str(c) for c, _ in slots) if slots else ""))
         problems = fw_check(bytes(payload[len(START_PREFIX):]))
         refused = [p for p in problems if not p.startswith("note:")]
@@ -385,6 +657,37 @@ def main(argv):
         if refused and "--force" not in args:
             die("not sent: fw_check predicts status 347 (--force sends it anyway)")
         show(*aci(IF_AWDL, CMD["StartInterface"], bytes(payload)))
+    elif op == "template":
+        # airdrop-12: at run time, as ACIAwdlAdapter::setAwdlParamsToStartedInterface does: one
+        # AciSetInterfaceConfiguration per TLV, {le16 tag, le16 length, value}, no prefix.
+        def opt(name, default):
+            return args[args.index(name) + 1] if name in args else default
+        ctx = template_ctx(args, opt)
+        psf = build_template("psf", opt("--psf", "mac"), ctx)
+        mif = build_template("mif", opt("--mif", "mac"), ctx)
+        template_report(psf, mif, ctx)
+        cmds = [(0xFE02, psf), (0xFE03, mif)]
+        bad = [p for t, v in cmds for p in fw_check(struct.pack("<HH", t, len(v)) + v)
+               if not p.startswith("note:")]
+        for p in bad:
+            print(f"fw_check: {p}")
+        print("fw_check: " + ("the firmware would refuse this with status 347" if bad
+                              else "the firmware's TLV parser takes this"))
+        if "--dry-run" in args:
+            for t, v in cmds:
+                print(f"  {t:#06x}/{len(v)}: {v.hex()}")
+            return
+        if bad:
+            die("not sent: fw_check predicts status 347")
+        rc = 0
+        for t, v in cmds:
+            print(f"SetInterfaceConfiguration {t:#06x}/{len(v)}")
+            ret, status, reply = aci(IF_AWDL, CMD["SetInterfaceConfiguration"],
+                                     struct.pack("<HH", t, len(v)) + v)
+            show(ret, status, reply)
+            rc |= ret != 0 or status != 0
+        if rc:
+            sys.exit(1)
     elif op == "start":
         ret, status, reply = defaults(IF_AWDL)
         if ret:

@@ -1,0 +1,43 @@
+#!/bin/bash
+# omarchy-airdrop-screenshot: take a screenshot with Omasnap and send it with AirDrop.
+#
+#   omarchy-airdrop-screenshot [smart|region|windows|fullscreen]   pick what to capture, then the device
+#   omarchy-airdrop-screenshot --last                              send the newest saved screenshot
+#
+# Omasnap saves the shot (the usual folder, OMASNAP_SCREENSHOT_DIR or ~/Pictures/Screenshots); cancelling it sends
+# nothing. The device is chosen as omarchy-airdrop-send chooses it.
+set -uo pipefail
+
+GLYPH_SEND=$'\xf3\xb0\x92\x8a'
+notify() { omarchy-notification-send -g "$GLYPH_SEND" -u "${3:-normal}" "$1" ${2:+"$2"} 2>/dev/null || true; }
+
+dir=${OMASNAP_SCREENSHOT_DIR:-${OMARCHY_SCREENSHOT_DIR:-$HOME/Pictures/Screenshots}}
+
+newest() { find "$dir" -maxdepth 1 -type f \( -name '*.png' -o -name '*.jpg' -o -name '*.webp' \) -printf '%T@\t%p\n' 2>/dev/null | sort -rn | head -n1 | cut -f2-; }
+
+case ${1:-smart} in
+  -h|--help) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  --last)
+    shot=$(newest)
+    [[ -n $shot ]] || { notify "AirDrop: no screenshot yet" "Nothing in $dir."; exit 1; }
+    exec omarchy-airdrop-send "$shot" ;;
+  smart|region|windows|fullscreen|scroll) mode=${1:-smart} ;;
+  *) echo "usage: omarchy-airdrop-screenshot [smart|region|windows|fullscreen|scroll|--last]" >&2; exit 2 ;;
+esac
+
+mkdir -p "$dir"
+marker=$(mktemp --tmpdir="${XDG_RUNTIME_DIR:-/tmp}" airdrop-shot.XXXXXX) || exit 1
+trap 'rm -f "$marker"' EXIT
+
+# Omasnap runs until the shot is taken or dismissed; "save" writes the file without touching the clipboard.
+omarchy-capture-screenshot "$mode" save
+
+# Its file can land a moment after it exits.
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+  shot=$(find "$dir" -maxdepth 1 -type f -newer "$marker" \( -name '*.png' -o -name '*.jpg' -o -name '*.webp' \) -printf '%T@\t%p\n' 2>/dev/null | sort -rn | head -n1 | cut -f2-)
+  [[ -n $shot ]] && break
+  sleep 0.2
+done
+[[ -n ${shot:-} ]] || exit 0   # dismissed
+
+exec omarchy-airdrop-send "$shot"

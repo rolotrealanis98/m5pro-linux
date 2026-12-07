@@ -1,0 +1,21 @@
+# omarchy-airdrop (m5pro-linux contrib/omarchy-mac/airdrop/omarchy-airdrop)
+[Unit]
+Description=AirDrop service (AWDL, receive and send) for Omarchy
+After=network.target bluetooth.service
+Wants=bluetooth.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/lib/omarchy-airdrop/omarchy-airdropd
+RuntimeDirectory=omarchy-airdrop
+RuntimeDirectoryMode=0755
+StateDirectory=omarchy-airdrop
+StateDirectoryMode=0700
+Restart=on-failure
+RestartSec=3
+# root for AWDL (netlink / debugfs), mDNS on awdl0, AF_PACKET and the BLE mgmt socket; files are written and read
+# by child processes running as the owner (so no ProtectHome: they write ~/Downloads)
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
