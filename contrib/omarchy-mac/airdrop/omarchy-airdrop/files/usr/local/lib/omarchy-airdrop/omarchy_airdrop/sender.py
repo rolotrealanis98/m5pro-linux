@@ -211,14 +211,18 @@ def send(dev, scanned, chunks, iface, ctx, me, progress, fmt="dvzip", ask_timeou
         up.head("/Upload", ctype, None, {"TransferID": tid, "TotalBytes": str(scanned["bytes"])})
         up.s.settimeout(ask_timeout)
         sent, last = 0, 0.0
-        for c in chunks:
-            if "ask" in result and result["ask"] != 200:
-                raise Declined(f"{dev['name']} declined")
-            up.chunk(enc.frame(c))
-            sent += len(c)
-            if time.monotonic() - last > 0.5:
-                last = time.monotonic()
-                progress("upload" if result.get("ask") == 200 else "ask", "", sent, total)
+        records = enc.records(chunks)
+        try:
+            for n, rec in records:
+                if "ask" in result and result["ask"] != 200:
+                    raise Declined(f"{dev['name']} declined")
+                up.chunk(rec)
+                sent += n
+                if time.monotonic() - last > 0.5:
+                    last = time.monotonic()
+                    progress("upload" if result.get("ask") == 200 else "ask", "", sent, total)
+        finally:
+            records.close()          # ends the compression threads at once, whichever way the loop ended
         up.chunk(enc.close())
         up.end_chunks()
         progress("upload", "sent, waiting for the receiver", sent, total)

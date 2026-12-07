@@ -459,6 +459,7 @@ def cpio_stream(members, opener=open):
 
 SAMPLE = 4096        # bytes from the middle of a record that deflate() tries at zlib's fastest level
 INCOMPRESSIBLE = 0.9    # a sample that stays above this share of its size is not worth compressing
+WORKERS = min(4, os.cpu_count() or 1)       # records compressed at once when sending
 
 
 def deflate(data, level=6):
@@ -501,6 +502,27 @@ class DvzipEncoder:
         """DATA as a record of its own (after whatever feed() left pending)."""
         return self.close() + (self._rec(data) if data else b"")
 
+    def records(self, chunks, workers=WORKERS):
+        """Yield (payload bytes, record) for each of CHUNKS, in order, each chunk as a record of its own (as frame()).
+        WORKERS records are compressed at once: zlib lets go of the interpreter lock, so one core no longer sets the
+        speed of a send. Reading the next chunk and writing the last record go on meanwhile."""
+        if workers <= 1:
+            for c in chunks:
+                yield len(c), self.frame(c)
+            return
+        from collections import deque
+        from concurrent.futures import ThreadPoolExecutor
+        pending = deque()
+        with ThreadPoolExecutor(workers, "dvzip") as pool:
+            for c in chunks:
+                pending.append((len(c), pool.submit(self._rec, c) if c else None))
+                if len(pending) >= 2 * workers:
+                    n, f = pending.popleft()
+                    yield n, f.result() if f else b""
+            while pending:
+                n, f = pending.popleft()
+                yield n, f.result() if f else b""
+
 
 class GzipEncoder:
     def __init__(self, level=6):
@@ -514,6 +536,10 @@ class GzipEncoder:
 
     def frame(self, data):
         return self.z.compress(data)
+
+    def records(self, chunks, workers=1):
+        for c in chunks:
+            yield len(c), self.frame(c)
 
 
 def encoder_for(fmt, record=1 << 20):

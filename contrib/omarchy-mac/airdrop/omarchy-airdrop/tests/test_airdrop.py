@@ -242,6 +242,24 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(d.feed(body) + d.close(), b"".join(pieces))
         self.assertEqual(d.records, 4)
 
+    def test_encoder_records_in_parallel_equal_the_serial_ones(self):
+        """Compressing several records at once changes nothing on the wire: same records, same order, whatever the
+        workers' speed; ending the loop early (a cancel, a decline) ends the threads."""
+        pieces = [os.urandom(65536) if i % 3 == 0 else (b"text %d " % i) * 9000 for i in range(40)] + [b"", b"end"]
+        serial = [(len(p), archive.DvzipEncoder().frame(p)) for p in pieces]
+        for workers in (1, 2, 4, 8):
+            self.assertEqual(list(archive.DvzipEncoder().records(iter(pieces), workers)), serial, workers)
+        gz = archive.GzipEncoder()
+        body = b"".join(rec for _n, rec in gz.records(iter(pieces))) + gz.close()
+        self.assertEqual(zlib.decompress(body, 47), b"".join(pieces))
+        def workers():
+            return [t for t in threading.enumerate() if t.name.startswith("dvzip")]
+        it = archive.DvzipEncoder().records(iter(pieces * 5), 4)
+        next(it)
+        self.assertTrue(workers())
+        it.close()
+        self.assertEqual(workers(), [])
+
     def test_roundtrip_gzip_cpio(self):
         body = self._roundtrip("cpio")
         self.assertEqual(body[:2], b"\x1f\x8b")
