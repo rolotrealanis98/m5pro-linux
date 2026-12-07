@@ -45,8 +45,8 @@ kernel refuses every command on interface 0 except read-only queries.
                                       "template"); default none (empty, as before).
   aci-probe.py template [--psf SET] [--mif SET] [--dps mac|owl] [--mac MAC] [--metric N]
                         [--elect MASTER,SYNC,DIST,MMETRIC] [--name HOST] [--bssid MAC] [--chan N]
-                        [--version 0xa2] [--cc US] [--social 0x1] [--dps-flags N] [--dps-ext N]
-                        [--dry-run]
+                        [--version 0xa2] [--devclass 1|2|8] [--cc US] [--social 0x1] [--dps-flags N]
+                        [--dps-ext N] [--dry-run]
                                       airdrop-12: AciSetInterfaceConfiguration (12) on interface 1
                                       with fe02 (PSF extra TLVs, <= 0x180 bytes), then fe03 (MIF,
                                       <= 0x500): what macOS's IO80211AWDLPeerManager::
@@ -256,8 +256,9 @@ def tlv_arpa(name):
 
 
 def tlv_version(c):
-    """15: version (macOS 27.3 sends 0xa2), device class (1 macOS)."""
-    return air(0x15, bytes([c["version"], 1]))
+    """15: version (macOS 27.3 sends 0xa2), device class (1 macOS, 2 iOS/watchOS, 8 tvOS: macOS's AWDL driver lets
+    AirPlay register traffic only to tvOS peers, airplay-20)."""
+    return air(0x15, bytes([c["version"], c.get("devclass", 1)]))
 
 
 def build_template(kind, which, c):
@@ -344,6 +345,7 @@ def template_ctx(args, opt):
     metric = int(opt("--metric", "65"), 0)
     c = {"mac": mac, "metric": metric, "mcounter": 0, "master": mac, "sync": mac, "distance": 0,
          "mmetric": metric, "version": int(opt("--version", "0xa2"), 0),
+         "devclass": int(opt("--devclass", "1"), 0),
          "cc": (opt("--cc", "US").encode() + b"\0\0\0")[:3],
          "social": int(opt("--social", "0x1"), 0), "dps": opt("--dps", "mac"),
          "dps_flags": int(opt("--dps-flags", "0x8b03"), 0),

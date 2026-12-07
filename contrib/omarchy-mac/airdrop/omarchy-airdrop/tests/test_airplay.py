@@ -209,7 +209,7 @@ class AirPlayHelperTests(unittest.TestCase):
         self.assertIsNone(airplay.parse_line("using network ports UDP 7100 7000 7001 TCP 7100 7000 7001"))
 
     def test_peers_from_ss(self):
-        out = ("0 0 [fe80::ec01:79ff:fed9:96aa]%awdl0:7000 [fe80::cc1f:42ff:fee8:6e]%awdl0:51234\n"
+        out = ("0 0 [fe80::ec01:79ff:fed9:96aa]%awdl0:7000 [fe80::cc1f:42ff:fee8:6e]:51234\n"
                "0 0 [::ffff:192.168.1.42]:7000 [::ffff:192.168.1.20]:50000\n"
                "0 0 [::1]:7000 [::1]:40000\n"
                "0 0 192.168.1.42:7000 192.168.1.20:50001\n")

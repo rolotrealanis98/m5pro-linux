@@ -25,7 +25,7 @@ AX=${AX:-/Volumes/m5pro/bench/airdrop/airplay20-20261207/tools}
 LOCK=${LOCK:-/Volumes/m5pro/bench/airdrop/integration/MBP-LOCK}
 OUT=${OUT:-/Volumes/m5pro/bench/airdrop/integration/e2e-$(date +%Y%m%d)}
 LINUX_NAME=${LINUX_NAME:-m5pro Linux}
-MARK="# e2e-airplay (remove)"
+DEL="/^# >>> e2e-airplay/,/^# <<< e2e-airplay/d"   # the test settings block in /etc/omarchy-airdrop.conf
 OP=${1:-}
 mkdir -p "$OUT"
 mbp() { timeout 120 "$MBP" "$@"; }
@@ -40,7 +40,7 @@ start)
   st=$(mbp 'jq -c "{mode,busy}" /run/omarchy-airdrop/state.json')
   case $st in *'"mode":"off"'*'"busy":null'*) ;; *) log "MacBook busy ($st): not restarting the daemon"; exit 1;; esac
   lan=yes; [ "$MODE" = awdl ] && lan=no
-  mbp "sed -i '/$MARK/d' /etc/omarchy-airdrop.conf; printf 'airplay_lan=$lan   $MARK\nairplay_args=-FPSdata   $MARK\nlog_level=debug   $MARK\n' >> /etc/omarchy-airdrop.conf; systemctl restart omarchy-airdropd; sleep 2; omarchy-airdrop airplay on --minutes 20" | tee -a "$OUT/airplay-e2e.log"
+  mbp "sed -i '$DEL' /etc/omarchy-airdrop.conf; printf '# >>> e2e-airplay (test settings, removed by e2e-airplay.sh stop)\nairplay_lan=$lan\nairplay_args=-FPSdata\nlog_level=debug\n# <<< e2e-airplay\n' >> /etc/omarchy-airdrop.conf; systemctl restart omarchy-airdropd; sleep 2; omarchy-airdrop airplay on --minutes 20" | tee -a "$OUT/airplay-e2e.log"
   mbp 'ip -6 -br addr show dev awdl0' | tee -a "$OUT/airplay-e2e.log"
   ts=$(date +%H%M%S)
   sudo tcpdump -i awdl0 -s 128 -w "$OUT/airplay-studio-awdl0-$ts.pcap" 'tcp port 7000 or tcp port 7100 or udp portrange 7000-7001 or udp port 7100 or udp port 5353' >/dev/null 2>&1 &
@@ -81,7 +81,7 @@ unmirror)
   "$HELPERS/axpress" ControlCenter "$LINUX_NAME" --press && log "unpicked $LINUX_NAME"
   ;;
 stop)
-  mbp "omarchy-airdrop airplay off; sed -i '/$MARK/d' /etc/omarchy-airdrop.conf; systemctl restart omarchy-airdropd" | tee -a "$OUT/airplay-e2e.log"
+  mbp "omarchy-airdrop airplay off; sed -i '$DEL' /etc/omarchy-airdrop.conf; systemctl restart omarchy-airdropd" | tee -a "$OUT/airplay-e2e.log"
   for f in "$OUT"/.airplay-tcpdump-*.pid "$OUT/.airplay-caffeinate.pid"; do
     [ -f "$f" ] && { sudo kill "$(cat "$f")" 2>/dev/null || kill "$(cat "$f")" 2>/dev/null; rm -f "$f"; }
   done

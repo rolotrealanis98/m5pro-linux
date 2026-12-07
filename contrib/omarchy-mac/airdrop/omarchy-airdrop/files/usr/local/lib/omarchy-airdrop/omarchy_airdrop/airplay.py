@@ -177,8 +177,8 @@ def parse_line(line):
 
 
 def peers(port, ss_output=None):
-    """Senders connected to UxPlay's RTSP PORT: [{"addr", "iface", "via": "awdl"|"lan"}] from `ss` (which has the
-    link-local zone), loopback left out."""
+    """Senders connected to UxPlay's RTSP PORT: [{"addr", "iface", "via": "awdl"|"lan"}] from `ss` (the link-local
+    zone is on the local address: `[fe80::a]%awdl0:7000 [fe80::b]:51994`), loopback left out."""
     if ss_output is None:
         try:
             ss_output = subprocess.run(["ss", "-tnH", "state", "established", f"( sport = :{port} )"],
@@ -190,12 +190,14 @@ def peers(port, ss_output=None):
         f = line.split()
         if len(f) < 4:
             continue
-        peer = f[-1]
+        peer, local = f[-1], f[-2]
         host = peer.rsplit(":", 1)[0].strip("[]")
         if host.startswith("::ffff:"):
             host = host[7:]
         addr, _, iface = host.partition("%")
         addr = addr.strip("[]")
+        if not iface and "%" in local:          # ss puts the link-local zone on the local side only
+            iface = local.rsplit(":", 1)[0].partition("%")[2]
         if addr in ("::1", "127.0.0.1") or addr.startswith("127."):
             continue
         out.append({"addr": addr, "iface": iface or None, "via": "awdl" if iface.startswith("awdl") else "lan"})
@@ -227,7 +229,9 @@ class UxPlay:
         except OSError:
             pass
         self.stopping = False
-        self.proc = subprocess.Popen([exe] + self.argv[1:], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        # UxPlay prints with stdio: line-buffer it, or its lines (the pairing code!) sit in a pipe buffer
+        stdbuf = shutil.which("stdbuf", path=self.env.get("PATH"))
+        self.proc = subprocess.Popen(([stdbuf, "-oL", "-eL"] if stdbuf else []) + [exe] + self.argv[1:], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                      stderr=subprocess.STDOUT, user=self.pw.pw_uid, group=self.pw.pw_gid,
                                      extra_groups=os.getgrouplist(self.pw.pw_name, self.pw.pw_gid),
                                      cwd=self.pw.pw_dir, env=self.env, start_new_session=True)

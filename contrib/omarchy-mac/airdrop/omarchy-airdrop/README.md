@@ -65,6 +65,10 @@ sender). Work log and evidence: `/Volumes/m5pro/bench/requests/airdrop-14-usersp
   awdl0 ("FullAWDL"); a Mac receiver advertises a short `_airplay-p2p._tcp` record only while a BLE AirPlay Source is
   near ("PartialAWDL"). We do what the Apple TV does: no BLE needed (a receiver's BLE "AirPlay Target", type 0x09 with
   its IPv4 address and port, only helps on a shared network; across networks the sender ignores it: "NAT present").
+  To *connect*, the sender's Wi-Fi driver must accept the peer as an AirPlay sink: its AWDL data path state flags need
+  0x0040 (AirPlay sink) and 0x0400 (solo mode), else "airplayToATVAllowed ... is not an Apple TV" and the connect
+  fails at once; during the session the sender runs AWDL in `RealTimeGroup` (all slots on one channel) and the sink
+  must follow it. Both are kernel work (KERNEL-API.md Requests, airplay-20); see Open issues.
 - Design: the daemon runs UxPlay as the desktop user in their session (environment from the user manager), reads its
   exact TXT records from `GET /info?txtAirPlay&txtRAOP` (no CSeq: UxPlay's BLE-discovery form) and answers
   `NAME._airplay._tcp` and `DEVICEID@NAME._raop._tcp` on awdl0 with the EUI-64 address (`mdns.Responder` with several
@@ -171,6 +175,12 @@ Probe backend (kernel 7.3.0-g7826295d7ff0):
   `recv-stop N off|suspend`, `send N [BYTES]`, run on the Studio.
 
 ## Open issues
+
+- **Peer-to-peer AirPlay stops at pairing (kernel).** Verified 2026-12-07 with the Studio, AWDL only: listed in Screen
+  Mirroring, connected over awdl0 and reached the code prompt only after the AirPlay-sink flags were sent by hand
+  (`aci-probe.py template ... --dps-flags 0x8f43`, test only); then the MacBook's answers reached the Studio 26 s late
+  because the Studio had moved AWDL to its RealTimeGroup schedule. Needs the two kernel items in KERNEL-API.md
+  (airplay-20). LAN AirPlay is plain UxPlay and is not affected. Record: `requests/airdrop-20-airplay.md`.
 
 - AWDL datapath on the probe kernel: Studio -> MacBook uploads sometimes lost the end of the TCP stream (no more data,
   no FIN on an established awdl0 connection), and once the Studio's upload connect timed out (`NWError 60`). The

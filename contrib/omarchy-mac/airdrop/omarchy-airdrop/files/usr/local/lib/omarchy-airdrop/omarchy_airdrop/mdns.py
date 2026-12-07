@@ -279,23 +279,26 @@ class Responder(threading.Thread):
                 if len(pkt) < 12 or struct.unpack(">H", pkt[2:4])[0] & 0x8000:
                     continue
                 want, qu = self.wants(pkt)
-            except (OSError, IndexError, ValueError, struct.error):
+            except (OSError, IndexError, ValueError, struct.error, UnicodeError):
                 continue
             if not want:
                 continue
-            resp = self.build(want)
-            if src[1] != MDNS_PORT:          # legacy unicast query: echo the id and the questions
-                qd = struct.unpack(">H", pkt[4:6])[0]
-                off = 12
-                for _ in range(qd):
-                    _, off = read_name(pkt, off)
-                    off += 4
-                resp = pkt[:2] + resp[2:4] + struct.pack(">H", qd) + resp[6:12] + pkt[12:off] + resp[12:]
-                self._send(resp, src)
-            else:
-                self._send(resp, (src[0], src[1], 0, self.idx) if qu else None)
-            self.answered += 1
-            log.debug("query from %s for %s%s", src[0], sorted(want), " QU" if qu else "")
+            try:                             # never let one odd packet end the responder
+                resp = self.build(want)
+                if src[1] != MDNS_PORT:          # legacy unicast query: echo the id and the questions
+                    qd = struct.unpack(">H", pkt[4:6])[0]
+                    off = 12
+                    for _ in range(qd):
+                        _, off = read_name(pkt, off)
+                        off += 4
+                    resp = pkt[:2] + resp[2:4] + struct.pack(">H", qd) + resp[6:12] + pkt[12:off] + resp[12:]
+                    self._send(resp, src)
+                else:
+                    self._send(resp, (src[0], src[1], 0, self.idx) if qu else None)
+                self.answered += 1
+                log.debug("query from %s for %s%s", src[0], sorted(map(str, want)), " QU" if qu else "")
+            except Exception as e:
+                log.warning("answering %s: %s", src[0], e)
         try:
             if self._addr() is not None:
                 self._send(self.build(self.announce_set(), ttl=0))
