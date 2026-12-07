@@ -240,8 +240,15 @@ class FakeUx:
 class FakeAwdl:
     name, iface, does_neighbours = "fake", "lo", True
 
-    def __init__(self, fail=False):
+    def __init__(self, fail=False, sink_error=None):
         self.fail, self.up, self.stops = fail, False, 0
+        self.sink_calls, self.sink_error = [], sink_error
+
+    def set_airplay(self, on):
+        self.sink_calls.append((on, self.up))
+        if self.sink_error:
+            raise awdl.AwdlError(self.sink_error)
+        return {"airplay": on, "dps_flags": 0x8F43 if on else 0x8B03}
 
     def start(self):
         if self.fail:
@@ -326,6 +333,30 @@ class DaemonAirPlayTests(unittest.TestCase):
         self.assertFalse(ux.alive())
         self.assertEqual(self.awdl.stops, 1)
         self.assertNotIn("airplay", self.d.holders)
+
+    def test_awdl_sink_flags_on_and_off(self):
+        self.d.airplay_on()
+        self.assertEqual(self.awdl.sink_calls, [(True, True)])
+        self.assertEqual((self.d.state["airplay"]["sink"], self.d.state["airplay"]["dps_flags"]), (True, 0x8F43))
+        self.d.airplay_off()
+        self.assertEqual(self.awdl.sink_calls, [(True, True), (False, True)])     # flags off before AWDL stops
+        self.assertEqual(self.awdl.stops, 1)
+        self.assertFalse(self.d.state["airplay"]["sink"])
+
+    def test_awdl_sink_flags_unsupported_kernel(self):
+        self.awdl.sink_error = "centauri_awdl command 6: Operation not supported"
+        self.d.airplay_on()                                     # AirPlay still comes up (LAN + AWDL records)
+        ap = self.d.state["airplay"]
+        self.assertEqual((ap["mode"], ap["status"], ap["awdl"], ap["sink"]), ("on", "ready", True, False))
+        self.d.airplay_off()
+        self.assertEqual(self.awdl.stops, 1)
+
+    def test_kernel_state_v2_attrs(self):
+        a = {awdl.A_RUNNING: b"\1", awdl.A_AIRPLAY: b"\1", awdl.A_DPS_FLAGS: (0x8F43).to_bytes(2, "little"),
+             awdl.A_FOLLOW: bytes.fromhex("1234fca68e9e"), awdl.A_SEQUENCE: bytes([6] * 16)}
+        st = awdl.KernelBackend._state(a)
+        self.assertEqual((st["airplay"], st["dps_flags"], st["follow"], st["sequence"]),
+                         (True, 0x8F43, "12:34:fc:a6:8e:9e", [6] * 16))
 
     def test_lan_only_when_awdl_fails(self):
         self.awdl = FakeAwdl(fail=True)

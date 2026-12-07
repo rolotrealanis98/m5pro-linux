@@ -468,7 +468,7 @@ class Daemon:
         return {"mode": "off", "status": "off", "name": self.cfg.get("airplay_name") or self.cfg["name"],
                 "awdl": False, "lan": airplay.yes(self.cfg.get("airplay_lan", "yes")), "port": None, "pin": None,
                 "pin_until": None, "client": None, "peers": [], "since": None, "idle_minutes": None, "idle_until": None,
-                "error": error}
+                "sink": False, "dps_flags": None, "error": error}
 
     def airplay_set(self, **kw):
         with self.lock:
@@ -530,6 +530,7 @@ class Daemon:
             if want_awdl:
                 try:
                     self.awdl_acquire("airplay")
+                    self._awdl_airplay(True)
                     host = "omarchy-ap-" + self.instance[:6]
                     self.ap_responder = mdns.Responder(self.backend.iface, host=host, name="mdns-airplay",
                                                        services=airplay.services(name, mac, ports[1], txt_ap,
@@ -561,10 +562,26 @@ class Daemon:
             ux, self.uxplay = self.uxplay, None
             if ux:
                 ux.stop()
+            if "airplay" in self.holders and self.state["airplay"].get("sink"):
+                self._awdl_airplay(False)               # AWDL may stay up for AirDrop: plain flags again
             self.awdl_release("airplay")
             self.airplay_set(**self.airplay_off_state(error=error))
         if was:
             log.info("AirPlay off (%s)", why)
+
+    def _awdl_airplay(self, on):
+        """Tell the AWDL backend we are (not) an AirPlay sink. Without it a Mac/iPhone refuses to stream over AWDL
+        ("not an Apple TV"); an older kernel without SET_ROLE only logs it (LAN AirPlay still works)."""
+        with self.awdl_lock:
+            b = self.backend
+            if b is None or not hasattr(b, "set_airplay") or self.state["awdl"] != "up":
+                return
+            try:
+                st = b.set_airplay(on)
+                self.airplay_set(sink=bool(on), dps_flags=st.get("dps_flags"))
+            except Exception as e:      # keep AirPlay/AirDrop going
+                log.warning("AWDL AirPlay sink %s: %s", "on" if on else "off", e)
+                self.airplay_set(sink=False, dps_flags=None)
 
     def _airplay_event(self, ev):
         kind = ev["type"]

@@ -81,7 +81,10 @@ NLMSG_ERROR, NLMSG_DONE = 2, 3
 
 FAMILY = "centauri_awdl"
 CMD_START, CMD_STOP, CMD_GET_STATE, CMD_GET_PEERS = 1, 2, 3, 4
+CMD_SET_ROLE = 6                                        # v2 (airplay-21)
 A_MAC, A_IFINDEX, A_IFNAME, A_RUNNING, A_REASON, A_MASTER, A_PARENT, A_SYNCED, A_CHANNEL, A_RINGS_FREE, A_PEERS = range(1, 12)
+A_AIRPLAY, A_FOLLOW, A_SEQUENCE, A_DPS_FLAGS = range(12, 16)        # v2
+DPS_FLAGS, DPS_AIRPLAY_SINK, DPS_AIRPLAY_SOLO = 0x8B03, 0x0040, 0x0400
 P_MAC, P_AGE_MS, P_RSSI, P_FRAMES, P_MASTER, P_DISTANCE, P_LINK = range(1, 8)
 
 
@@ -196,6 +199,14 @@ class KernelBackend:
             st["rings_free"] = struct.unpack("<I", a[A_RINGS_FREE][:4])[0]
         if A_REASON in a:
             st["reason"] = a[A_REASON][0]
+        if A_AIRPLAY in a:
+            st["airplay"] = bool(a[A_AIRPLAY][0])
+        if A_DPS_FLAGS in a:
+            st["dps_flags"] = struct.unpack("<H", a[A_DPS_FLAGS][:2])[0]
+        if A_FOLLOW in a:
+            st["follow"] = mac_str(a[A_FOLLOW])
+        if A_SEQUENCE in a:
+            st["sequence"] = list(a[A_SEQUENCE])
         return st
 
     def start(self):
@@ -211,6 +222,15 @@ class KernelBackend:
             self._call(CMD_STOP)
         except AwdlError as e:
             log.warning("stop: %s", e)
+
+    def set_airplay(self, on):
+        """AirPlay sink on the running AWDL (kernel API v2, SET_ROLE): our data path state says "AirPlay sink" (else a
+        Mac or iPhone refuses to stream to us: "not an Apple TV") and the kernel follows the source's channel sequence
+        while it streams. Raises AwdlError (EOPNOTSUPP etc.: an older kernel)."""
+        st = self._state(self._call(CMD_SET_ROLE, _nla(A_AIRPLAY, bytes([1 if on else 0]))))
+        log.info("AWDL AirPlay sink %s (data path state %s)", "on" if on else "off",
+                 f"{st['dps_flags']:#06x}" if "dps_flags" in st else "?")
+        return st
 
     def running(self):
         try:
@@ -376,6 +396,15 @@ class ProbeBackend:
 
     def running(self):
         return iface_exists(self.iface)
+
+    def set_airplay(self, on):
+        """AirPlay sink flags in our data path state, through the probe's template (old kernels; no channel
+        following there)."""
+        flags = DPS_FLAGS | (DPS_AIRPLAY_SINK | DPS_AIRPLAY_SOLO if on else 0)
+        self._probe("template", "--mac", self.mac, "--metric", str(self.metric), *self.TEMPLATE,
+                    "--dps-flags", f"{flags:#06x}")
+        log.info("AWDL AirPlay sink %s (probe template, data path state %#06x)", "on" if on else "off", flags)
+        return {"airplay": on, "dps_flags": flags}
 
     def status(self):
         txt = self._debugfs()
