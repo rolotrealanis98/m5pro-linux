@@ -242,6 +242,20 @@ class ArchiveTests(unittest.TestCase):
         self.assertIn("link", ex.skipped)
         self.assertIn("../evil.txt", ex.skipped)
 
+    def test_appledouble_skipped(self):
+        """iOS sends "._IMG.JPG" (AppleDouble metadata) next to a photo: only the photo is saved."""
+        def odc(name, data, mode=0o100644):
+            nb = name.encode() + b"\0"
+            return ("070707%06o%06o%06o%06o%06o%06o%06o%011o%06o%011o" % (0, 1, mode, 0, 0, 1, 0, 0, len(nb), len(data))).encode() + nb + data
+        arc = (odc("./IMG_0090.JPG", b"jpeg") + odc("./._IMG_0090.JPG", b"\x00\x05\x16\x07meta")
+               + odc("dir/__MACOSX/x", b"m") + odc("TRAILER!!!", b"", 0))
+        dest = os.path.join(self.dir, "appledouble")
+        os.makedirs(dest)
+        ex = archive.extract_stream([arc], "application/x-cpio-raw", dest)
+        self.assertEqual(os.listdir(dest), ["IMG_0090.JPG"])
+        self.assertEqual(ex.files, ["IMG_0090.JPG"])
+        self.assertIn("./._IMG_0090.JPG", ex.skipped)
+
     def test_no_trailer(self):
         raw = b"".join(archive.cpio_stream([]))[:-40]
         with self.assertRaises(archive.FormatError):

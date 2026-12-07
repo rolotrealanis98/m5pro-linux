@@ -151,6 +151,12 @@ def safe_relpath(name):
     return "/".join(parts) or None
 
 
+def is_appledouble(rel):
+    """True for macOS AppleDouble metadata members (iOS sends "._IMG_0090.JPG" next to the photo)."""
+    parts = rel.split("/")
+    return parts[-1].startswith("._") or "__MACOSX" in parts
+
+
 class CpioExtractor:
     """Streaming cpio (odc / newc) reader that writes regular files and directories below DEST.
 
@@ -222,6 +228,8 @@ class CpioExtractor:
             self.buf = b""
             return True
         rel = safe_relpath(name)
+        if rel and is_appledouble(rel):
+            rel = None           # macOS metadata ("._name", __MACOSX): not a user file
         fobj = None
         kind = stat.S_IFMT(mode)
         target = self._target(rel) if rel else None
