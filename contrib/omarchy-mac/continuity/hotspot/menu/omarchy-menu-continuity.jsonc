@@ -1,0 +1,11 @@
+  // >>> omarchy-continuity (m5pro-linux contrib/omarchy-mac/continuity): the paired iPhone over Bluetooth and Wi-Fi,
+  // no Apple ID. Trigger > iPhone, and the hotspot also in Setup > Network. Remove the block to undo.
+  "trigger.iphone": {"icon":"󰄜","label":"iPhone","aliases":["iphone","phone"],"description":"Hotspot, calls, messages from the paired iPhone"},
+  "trigger.iphone.hotspot": {"icon":"󰖩","label":"Connect to iPhone hotspot","aliases":["hotspot","tether","personal hotspot"],"description":"Wi-Fi with the saved password, Bluetooth if the Wi-Fi is not in range","when":"! omarchy-iphone-hotspot status >/dev/null","action":"omarchy-iphone-hotspot connect"},
+  "trigger.iphone.hotspot-off": {"icon":"󰖪","label":"Disconnect iPhone hotspot","aliases":["hotspot"],"when":"omarchy-iphone-hotspot status >/dev/null","action":"omarchy-iphone-hotspot disconnect"},
+  "trigger.iphone.call": {"icon":"󰏲","label":"Call…","aliases":["call","dial"],"description":"Dial a number through the iPhone","when":"command -v omarchy-iphone-call >/dev/null","action":"omarchy-iphone-call dial"},
+  "trigger.iphone.messages": {"icon":"󰍡","label":"Messages","description":"Latest messages on the iPhone","when":"command -v omarchy-iphone-messages >/dev/null","action":"omarchy-launch-floating-terminal-with-presentation 'omarchy-iphone-messages list -n 30'"},
+  "trigger.iphone.hotspot-password": {"icon":"󰌋","label":"Hotspot password…","description":"Save the Personal Hotspot Wi-Fi password","action":"omarchy-launch-floating-terminal-with-presentation 'omarchy-iphone-hotspot set-password'"},
+  "trigger.iphone.pair": {"icon":"󰂯","label":"Pair iPhone","description":"Discoverable for 3 minutes; then Settings > Bluetooth on the iPhone","action":"omarchy-launch-floating-terminal-with-presentation 'omarchy-iphone-pair; omarchy-iphone-pair --status'"},
+  "setup.network.iphone-hotspot": {"icon":"󰖩","label":"iPhone hotspot","description":"Connect, disconnect or save the password","target":"trigger.iphone"}
+  // <<< omarchy-continuity

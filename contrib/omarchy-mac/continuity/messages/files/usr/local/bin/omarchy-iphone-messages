@@ -1,0 +1,493 @@
+#!/usr/bin/env python3
+"""omarchy-iphone-messages: the iPhone's messages on the desktop over Bluetooth MAP (Message Access Profile), the
+profile car kits use. obexd (bluez-obex) is the MAP client; this is its desktop side.
+
+  omarchy-iphone-messages daemon          new-message notifications (Reply / Mark read) while the iPhone is
+                                          connected (the user service omarchy-iphone-messages.service runs this)
+  omarchy-iphone-messages list [-n N]     latest inbox messages
+  omarchy-iphone-messages send NUMBER TEXT...
+  omarchy-iphone-messages reply HANDLE    ask for the text (fuzzel) and answer that message's sender
+
+iOS decides what a car kit may do: it must be allowed on the iPhone (Settings > Bluetooth > (i) > Show
+Notifications). Which messages it lists and whether it accepts a sent message is the iPhone's choice; see README.
+Settings in ~/.config/omarchy-continuity/iphone.conf: IPHONE_NAME, MAP_POLL_SECONDS (default 60, 0 = off).
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import logging
+
+log = logging.getLogger("omarchy-iphone-messages")
+OBEX = "org.bluez.obex"
+MAP_ROOT = "/telecom/msg"
+
+
+# ------------------------------------------------------------------------------------------------ bMessage (pure)
+def build_bmessage(number, text, name=""):
+    """MAP 1.2 bMessage for a new SMS to `number` (TYPE SMS_GSM, UTF-8). LENGTH counts BEGIN:MSG..END:MSG."""
+    text = text.replace("\r\n", "\n").replace("\n", "\r\n")
+    msg = "BEGIN:MSG\r\n%s\r\nEND:MSG\r\n" % text
+    out = ("BEGIN:BMSG\r\nVERSION:1.0\r\nSTATUS:READ\r\nTYPE:SMS_GSM\r\nFOLDER:telecom/msg/outbox\r\n"
+           "BEGIN:VCARD\r\nVERSION:2.1\r\nN:\r\nTEL:\r\nEND:VCARD\r\n"
+           "BEGIN:BENV\r\nBEGIN:VCARD\r\nVERSION:2.1\r\nN:%s\r\nTEL:%s\r\nEND:VCARD\r\n"
+           "BEGIN:BBODY\r\nCHARSET:UTF-8\r\nLENGTH:%d\r\n%sEND:BBODY\r\nEND:BENV\r\nEND:BMSG\r\n"
+           % (name, number, len(msg.encode()), msg))
+    return out.encode()
+
+
+def parse_bmessage(data):
+    """bMessage bytes -> {"status", "type", "folder", "sender_name", "sender", "body"}."""
+    text = data.decode("utf-8", "replace") if isinstance(data, (bytes, bytearray)) else data
+    lines = text.replace("\r\n", "\n").split("\n")
+    out = {"status": "", "type": "", "folder": "", "sender_name": "", "sender": "", "body": ""}
+    depth_vcard, in_benv, in_msg, seen_originator = False, False, False, False
+    body, card = [], {}
+    for line in lines:
+        if in_msg:
+            if line == "END:MSG":
+                in_msg = False
+                continue
+            body.append(line)
+            continue
+        key, _, val = line.partition(":")
+        key = key.split(";", 1)[0].upper()
+        if key == "BEGIN" and val == "MSG":
+            in_msg = True
+            if body:
+                body.append("")
+        elif key == "BEGIN" and val == "BENV":
+            in_benv = True
+        elif key == "BEGIN" and val == "VCARD":
+            depth_vcard, card = True, {}
+        elif key == "END" and val == "VCARD":
+            depth_vcard = False
+            if not in_benv and not seen_originator:  # the originator vCard precedes the envelope
+                seen_originator = True
+                out["sender_name"] = card.get("FN") or card.get("N", "").replace(";", " ").strip()
+                out["sender"] = card.get("TEL") or card.get("EMAIL") or ""
+        elif depth_vcard:
+            if key in ("FN", "N", "TEL", "EMAIL") and key not in card:
+                card[key] = val.strip()
+        elif key in ("STATUS", "TYPE", "FOLDER") and not in_benv:
+            out[key.lower()] = val.strip()
+    out["body"] = "\n".join(body).strip("\n")
+    return out
+
+
+def message_summary(props, parsed=None):
+    """(summary, body) for a notification from Message1 properties (+ the fetched bMessage when there is one)."""
+    who = props.get("Sender") or (parsed or {}).get("sender_name") or props.get("SenderAddress") or \
+        (parsed or {}).get("sender") or "Unknown"
+    addr = props.get("SenderAddress") or (parsed or {}).get("sender") or ""
+    if addr and addr != who:
+        who_full = "%s (%s)" % (who, addr)
+    else:
+        who_full = who
+    body = (parsed or {}).get("body") or props.get("Subject") or ""
+    return who_full, body
+
+
+def handle_of(path):
+    """obexd names message objects .../message<handle>."""
+    tail = path.rsplit("/", 1)[-1]
+    return tail[len("message"):] if tail.startswith("message") else tail
+
+
+def body_escape(s):
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def load_settings():
+    path = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "omarchy-continuity",
+                        "iphone.conf")
+    out = {"IPHONE_NAME": "", "MAP_POLL_SECONDS": "60"}
+    try:
+        with open(path) as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    out[k.strip()] = v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    for k in list(out):
+        if k in os.environ:
+            out[k] = os.environ[k]
+    return out
+
+
+def is_iphone(props, wanted):
+    if not props.get("Paired"):
+        return False
+    name = (props.get("Name") or props.get("Alias") or "").replace("’", "'")
+    return name == wanted.replace("’", "'") if wanted else name.endswith("iPhone")
+
+
+def runtime_dir():
+    d = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/run/user/%d" % os.getuid()), "omarchy-iphone")
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    return d
+
+
+# ------------------------------------------------------------------------------------------------ MAP over obexd
+class Map:
+    def __init__(self, Gio, GLib, ses, sysbus, settings):
+        self.Gio, self.GLib, self.ses, self.sys, self.settings = Gio, GLib, ses, sysbus, settings
+        self.session = None
+        self.address = None
+
+    def call(self, bus, dest, path, iface, method, args=None, rtype=None, timeout=30000):
+        r = bus.call_sync(dest, path, iface, method, args, self.GLib.VariantType(rtype) if rtype else None,
+                          self.Gio.DBusCallFlags.NONE, timeout, None)
+        return r.unpack() if r is not None else None
+
+    def iphone(self):
+        objs = self.call(self.sys, "org.bluez", "/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects")[0]
+        for path, ifaces in objs.items():
+            d = ifaces.get("org.bluez.Device1")
+            if d and is_iphone(d, self.settings.get("IPHONE_NAME", "")):
+                return path, d
+        return None, None
+
+    def open(self):
+        if self.session:
+            return self.session
+        _p, dev = self.iphone()
+        if not dev:
+            raise RuntimeError("no paired iPhone (omarchy-iphone-pair)")
+        if not dev.get("Connected"):
+            raise RuntimeError("the iPhone is not connected")
+        GLib = self.GLib
+        self.session = self.call(self.ses, OBEX, "/org/bluez/obex", "org.bluez.obex.Client1", "CreateSession",
+                                 GLib.Variant("(sa{sv})", (dev["Address"], {"Target": GLib.Variant("s", "map")})),
+                                 "(o)")[0]
+        self.address = dev["Address"]
+        self.call(self.ses, OBEX, self.session, "org.bluez.obex.MessageAccess1", "SetFolder",
+                  GLib.Variant("(s)", (MAP_ROOT,)))
+        log.info("MAP session %s with %s", self.session, dev.get("Name"))
+        return self.session
+
+    def close(self):
+        if self.session:
+            try:
+                self.call(self.ses, OBEX, "/org/bluez/obex", "org.bluez.obex.Client1", "RemoveSession",
+                          self.GLib.Variant("(o)", (self.session,)))
+            except self.GLib.Error:
+                pass
+        self.session = None
+
+    def list(self, folder="inbox", count=20):
+        GLib = self.GLib
+        s = self.open()
+        r = self.call(self.ses, OBEX, s, "org.bluez.obex.MessageAccess1", "ListMessages",
+                      GLib.Variant("(sa{sv})", (folder, {"MaxCount": GLib.Variant("q", count),
+                                                         "SubjectLength": GLib.Variant("y", 255)})),
+                      "(a{oa{sv}})")[0]
+        return r
+
+    def fetch(self, msg_path, timeout=15.0):
+        """Message1.Get into a private runtime file; returns the parsed bMessage (file removed) or None."""
+        GLib = self.GLib
+        target = os.path.join(runtime_dir(), "msg-%s.bmsg" % handle_of(msg_path))
+        try:
+            transfer = self.call(self.ses, OBEX, msg_path, "org.bluez.obex.Message1", "Get",
+                                 GLib.Variant("(sb)", (target, False)), "(oa{sv})")[0]
+        except GLib.Error as e:
+            log.warning("Get %s: %s", handle_of(msg_path), e.message)
+            return None
+        end = time.monotonic() + timeout
+        ctx = GLib.MainContext.default()
+        status = "queued"
+        while time.monotonic() < end:
+            try:
+                status = self.call(self.ses, OBEX, transfer, "org.freedesktop.DBus.Properties", "Get",
+                                   GLib.Variant("(ss)", ("org.bluez.obex.Transfer1", "Status")), "(v)")[0]
+            except GLib.Error:
+                status = "complete" if os.path.exists(target) else "error"
+            if status in ("complete", "error"):
+                break
+            while ctx.pending():
+                ctx.iteration(False)
+            time.sleep(0.1)
+        try:
+            if status != "complete":
+                return None
+            with open(target, "rb") as f:
+                return parse_bmessage(f.read())
+        except OSError:
+            return None
+        finally:
+            try:
+                os.unlink(target)
+            except OSError:
+                pass
+
+    def mark_read(self, msg_path):
+        self.call(self.ses, OBEX, msg_path, "org.freedesktop.DBus.Properties", "Set",
+                  self.GLib.Variant("(ssv)", ("org.bluez.obex.Message1", "Read", self.GLib.Variant("b", True))))
+
+    def send(self, number, text):
+        GLib = self.GLib
+        s = self.open()
+        path = os.path.join(runtime_dir(), "out-%d.bmsg" % int(time.time() * 1000))
+        with open(path, "wb") as f:
+            f.write(build_bmessage(number, text))
+        try:
+            self.call(self.ses, OBEX, s, "org.bluez.obex.MessageAccess1", "PushMessage",
+                      GLib.Variant("(ssa{sv})", (path, "outbox", {"Charset": GLib.Variant("s", "utf8"),
+                                                                  "Transparent": GLib.Variant("b", False),
+                                                                  "Retry": GLib.Variant("b", True)})),
+                      "(oa{sv})")
+        finally:
+            # obexd reads the file while the transfer runs; leave it a moment, then remove it
+            GLib.timeout_add_seconds(30, lambda: (os.path.exists(path) and os.unlink(path), False)[1])
+
+
+def ask_text(prompt):
+    if not shutil.which("fuzzel"):
+        return None
+    r = subprocess.run(["fuzzel", "--dmenu", "--prompt-only=%s " % prompt, "--lines=0", "--width=60"],
+                       capture_output=True, text=True)
+    return r.stdout.strip() or None
+
+
+def connect():
+    import gi
+    gi.require_version("Gio", "2.0")
+    from gi.repository import Gio, GLib
+    return Gio, GLib, Gio.bus_get_sync(Gio.BusType.SESSION, None), Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+
+
+def quit_on_signals(GLib, loop):
+    try:
+        import gi
+        gi.require_version("GLibUnix", "2.0")
+        from gi.repository import GLibUnix
+        add = GLibUnix.signal_add
+    except (ImportError, ValueError, AttributeError):
+        add = GLib.unix_signal_add
+    for sig in (15, 2):
+        add(GLib.PRIORITY_DEFAULT, sig, lambda: (loop.quit(), False)[1])
+
+
+def daemon():
+    Gio, GLib, ses, sysbus = connect()
+    settings = load_settings()
+    mp = Map(Gio, GLib, ses, sysbus, settings)
+    st = {"seen": set(), "baseline": False, "shown": {}, "by_nid": {}, "retry": 0.0, "msgs": {}}
+
+    def notify(summary, body, actions, replaces=0):
+        hints = {"urgency": GLib.Variant("y", 1), "desktop-entry": GLib.Variant("s", "omarchy-iphone"),
+                 "category": GLib.Variant("s", "im.received")}
+        try:
+            r = ses.call_sync("org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+                              "org.freedesktop.Notifications", "Notify",
+                              GLib.Variant("(susssasa{sv}i)", ("Messages (iPhone)", replaces, "internet-chat",
+                                                               summary, body_escape(body), actions, hints, -1)),
+                              GLib.VariantType("(u)"), Gio.DBusCallFlags.NONE, 5000, None)
+            return r.unpack()[0]
+        except GLib.Error as e:
+            log.warning("Notify: %s", e.message)
+            return 0
+
+    def show(path, props):
+        h = handle_of(path)
+        if h in st["seen"]:
+            return
+        st["seen"].add(h)
+        folder = (props.get("Folder") or "").lower()
+        if folder and "inbox" not in folder:
+            return
+        if props.get("Read"):
+            return
+        parsed = mp.fetch(path)
+        summary, body = message_summary(props, parsed)
+        st["msgs"][h] = {"path": path, "props": props, "parsed": parsed}
+        reply_to = props.get("SenderAddress") or (parsed or {}).get("sender") or ""
+        actions = (["reply", "Reply"] if reply_to else []) + ["read", "Mark read"]
+        nid = notify(summary, body or "(no text)", actions)
+        if nid:
+            st["by_nid"][nid] = h
+
+    def sync(baseline=False):
+        try:
+            msgs = mp.list("inbox", 20)
+        except (RuntimeError, GLib.Error) as e:
+            log.info("MAP: %s", getattr(e, "message", None) or e)
+            mp.close()
+            return False
+        if baseline:
+            st["seen"] |= {handle_of(p) for p in msgs}
+            st["baseline"] = True
+            log.info("MAP inbox: %d messages already there (not shown)", len(msgs))
+        else:
+            for p, props in sorted(msgs.items()):
+                show(p, props)
+        return True
+
+    def reconcile():
+        try:
+            _p, dev = mp.iphone()
+        except GLib.Error:
+            dev = None
+        if not dev or not dev.get("Connected"):
+            if mp.session:
+                log.info("iPhone gone: MAP session closed")
+            mp.close()
+            st["baseline"] = False
+            return
+        if not mp.session and time.monotonic() - st["retry"] > 30:
+            st["retry"] = time.monotonic()
+            sync(baseline=not st["baseline"])
+
+    def on_obex_added(c, sender, path, iface, sig, args):
+        opath, ifaces = args.unpack()
+        m = ifaces.get("org.bluez.obex.Message1")
+        if m is not None and mp.session and opath.startswith(mp.session + "/") and st["baseline"]:
+            GLib.idle_add(lambda: (show(opath, m), False)[1])  # MNS NewMessage event
+
+    def on_bluez(c, sender, path, iface, sig, args):
+        if args.unpack()[0] == "org.bluez.Device1":
+            GLib.idle_add(lambda: (reconcile(), False)[1])
+
+    def on_action(c, sender, path, iface, sig, args):
+        nid, key = args.unpack()
+        h = st["by_nid"].get(nid)
+        if h is None:
+            return
+        m = st["msgs"].get(h, {})
+        try:
+            if key == "read":
+                mp.mark_read(m["path"])
+            elif key in ("reply", "default"):
+                to = m["props"].get("SenderAddress") or (m.get("parsed") or {}).get("sender")
+                who = m["props"].get("Sender") or to
+                text = ask_text("Reply to %s:" % who)
+                if text:
+                    mp.send(to, text)
+                    notify("Sent to %s" % who, text, [])
+        except (GLib.Error, RuntimeError, KeyError) as e:
+            notify("Message not sent", getattr(e, "message", None) or str(e), [])
+
+    ctl_xml = """<node><interface name="org.omarchy.IphoneMessages1">
+      <method name="List"><arg direction="in" type="u"/><arg direction="out" type="s"/></method>
+      <method name="Send"><arg direction="in" type="s"/><arg direction="in" type="s"/></method>
+      <method name="Reply"><arg direction="in" type="s"/></method></interface></node>"""
+
+    def ctl(conn, sender, path, iface, method, params, inv):
+        try:
+            a = params.unpack()
+            if method == "List":
+                inv.return_value(GLib.Variant("(s)", (json.dumps(listing(mp.list("inbox", a[0]))),)))
+                return
+            if method == "Send":
+                mp.send(a[0], a[1])
+            elif method == "Reply":
+                m = st["msgs"].get(a[0])
+                if not m:
+                    raise RuntimeError("no message %s" % a[0])
+                text = ask_text("Reply:")
+                if text:
+                    mp.send(m["props"].get("SenderAddress") or m["parsed"]["sender"], text)
+            inv.return_value(None)
+        except (GLib.Error, RuntimeError) as e:
+            inv.return_dbus_error("org.omarchy.IphoneMessages1.Error", getattr(e, "message", None) or str(e))
+
+    ses.signal_subscribe(OBEX, "org.freedesktop.DBus.ObjectManager", "InterfacesAdded", None, None,
+                         Gio.DBusSignalFlags.NONE, on_obex_added)
+    sysbus.signal_subscribe("org.bluez", "org.freedesktop.DBus.Properties", "PropertiesChanged", None, None,
+                            Gio.DBusSignalFlags.NONE, on_bluez)
+    ses.signal_subscribe("org.freedesktop.Notifications", "org.freedesktop.Notifications", "ActionInvoked",
+                         "/org/freedesktop/Notifications", None, Gio.DBusSignalFlags.NONE, on_action)
+    ses.register_object("/org/omarchy/IphoneMessages", Gio.DBusNodeInfo.new_for_xml(ctl_xml).interfaces[0], ctl,
+                        None, None)
+    Gio.bus_own_name_on_connection(ses, "org.omarchy.IphoneMessages", Gio.BusNameOwnerFlags.NONE, None, None)
+    try:  # start obexd now (D-Bus activation): its MNS record must be there when the iPhone looks (pairing, connect)
+        ses.call_sync(OBEX, "/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", None, None,
+                      Gio.DBusCallFlags.NONE, 10000, None)
+    except GLib.Error as e:
+        log.warning("obexd not reachable (bluez-obex installed?): %s", e.message)
+    reconcile()
+    poll = int(settings.get("MAP_POLL_SECONDS") or 0)
+    if poll > 0:  # MNS events are the main path; polling covers an iPhone that does not send them
+        GLib.timeout_add_seconds(poll, lambda: ((mp.session and st["baseline"] and sync()), True)[1])
+    GLib.timeout_add_seconds(10, lambda: (reconcile(), True)[1])
+    loop = GLib.MainLoop()
+    quit_on_signals(GLib, loop)
+    loop.run()
+    mp.close()
+    return 0
+
+
+def listing(msgs):
+    out = []
+    for p, props in sorted(msgs.items(), key=lambda kv: kv[1].get("Timestamp", ""), reverse=True):
+        who, body = message_summary(props)
+        out.append({"handle": handle_of(p), "from": who, "time": props.get("Timestamp", ""),
+                    "read": bool(props.get("Read")), "type": props.get("Type", ""), "text": body})
+    return out
+
+
+def cli(argv):
+    cmd = argv[0] if argv else "list"
+    if cmd in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0
+    if cmd == "daemon":
+        return daemon()
+    Gio, GLib, ses, sysbus = connect()
+
+    def via_daemon(method, args, rtype=None):
+        r = ses.call_sync("org.omarchy.IphoneMessages", "/org/omarchy/IphoneMessages",
+                          "org.omarchy.IphoneMessages1", method, args, GLib.VariantType(rtype) if rtype else None,
+                          Gio.DBusCallFlags.NO_AUTO_START, 60000, None)
+        return r.unpack() if r is not None else None
+
+    def daemon_absent(e):
+        return "ServiceUnknown" in (e.message or "") or "NameHasNoOwner" in (e.message or "")
+
+    try:
+        if cmd == "list":
+            n = int(argv[argv.index("-n") + 1]) if "-n" in argv else 20
+            try:
+                rows = json.loads(via_daemon("List", GLib.Variant("(u)", (n,)), "(s)")[0])
+            except GLib.Error as e:
+                if not daemon_absent(e):
+                    raise
+                mp = Map(Gio, GLib, ses, sysbus, load_settings())
+                rows = listing(mp.list("inbox", n))
+                mp.close()
+            if "--json" in argv:
+                print(json.dumps(rows, ensure_ascii=False))
+            for r in rows:
+                if "--json" not in argv:
+                    print("%s %s %s: %s" % ("  " if r["read"] else "* ", r["time"], r["from"], r["text"]))
+            return 0
+        if cmd == "send" and len(argv) >= 3:
+            number, text = argv[1], " ".join(argv[2:])
+            try:
+                via_daemon("Send", GLib.Variant("(ss)", (number, text)))
+            except GLib.Error as e:
+                if not daemon_absent(e):
+                    raise
+                mp = Map(Gio, GLib, ses, sysbus, load_settings())
+                mp.send(number, text)
+                mp.close()
+            return 0
+        if cmd == "reply" and len(argv) == 2:
+            via_daemon("Reply", GLib.Variant("(s)", (argv[1],)))
+            return 0
+    except (GLib.Error, RuntimeError) as e:
+        print((getattr(e, "message", None) or str(e)).split(": ", 1)[-1], file=sys.stderr)
+        return 1
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.DEBUG if os.environ.get("DEBUG") else logging.INFO,
+                        format="%(levelname)s %(message)s")
+    sys.exit(cli(sys.argv[1:]))

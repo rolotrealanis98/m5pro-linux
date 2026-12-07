@@ -1,0 +1,12 @@
+[Unit]
+Description=iPhone calls on the desktop: hands-free (HFP) call notifications and audio (m5pro-linux continuity)
+After=graphical-session.target pipewire.service wireplumber.service
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/bin/omarchy-iphone-call daemon
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

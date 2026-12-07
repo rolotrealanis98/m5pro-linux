@@ -1,0 +1,9 @@
+[
+  {"id": 31, "type": "PipeWire:Interface:Node", "info": {"props": {"node.name": "alsa_output.platform-audio-controller-1.stereo-fallback", "media.class": "Audio/Sink", "device.api": "alsa"}}},
+  {"id": 77, "type": "PipeWire:Interface:Node", "info": {"props": {"node.name": "bluez_input.AA_BB_CC_00_00_02.1", "media.class": "Audio/Source", "device.api": "bluez5", "api.bluez5.address": "AA:BB:CC:00:00:02", "api.bluez5.profile": "headset-audio-gateway", "api.bluez5.codec": "msbc"}}},
+  {"id": 78, "type": "PipeWire:Interface:Node", "info": {"props": {"node.name": "bluez_output.AA_BB_CC_00_00_02.1", "media.class": "Audio/Sink", "device.api": "bluez5", "api.bluez5.address": "AA:BB:CC:00:00:02", "api.bluez5.profile": "headset-audio-gateway", "api.bluez5.codec": "msbc"}}},
+  {"id": 79, "type": "PipeWire:Interface:Node", "info": {"props": {"node.name": "bluez_input.AA_BB_CC_00_00_02.2", "media.class": "Audio/Source", "device.api": "bluez5", "api.bluez5.address": "AA:BB:CC:00:00:02", "api.bluez5.profile": "a2dp-source", "api.bluez5.codec": "aac"}}},
+  {"id": 80, "type": "PipeWire:Interface:Node", "info": {"props": {"node.name": "bluez_output.40_B3_FA_00_00_01.1", "media.class": "Audio/Sink", "device.api": "bluez5", "api.bluez5.address": "40:B3:FA:00:00:01", "api.bluez5.profile": "a2dp-sink"}}},
+  {"id": 91, "type": "PipeWire:Interface:Node", "info": {"props": {"node.name": "omarchy-iphone-call-tx", "media.class": "Stream/Input/Audio"}}},
+  {"id": 5, "type": "PipeWire:Interface:Client", "info": {"props": {}}}
+]

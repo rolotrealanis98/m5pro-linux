@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+"""omarchy-iphone-pair: make this Mac pairable for the owner's iPhone, once, for every continuity feature.
+
+  omarchy-iphone-pair [--timeout SECONDS]   discoverable over Bluetooth Classic and LE (with the ANCS solicitation
+                                            watches use, so the iPhone lists this Mac and offers to share its
+                                            notifications) until an iPhone pairs or the time runs out (180 s)
+  omarchy-iphone-pair --status              which iPhone is paired, trusted and connected
+
+Then on the iPhone: Settings > Bluetooth > tap this Mac's name > Pair. The pairing agent already running on Omarchy
+(bt-agent) accepts it. The new device is marked Trusted (so calls, messages and tethering reconnect without asking)
+and its name is saved as IPHONE_NAME in ~/.config/omarchy-continuity/iphone.conf. A device that pairs in that
+window but is not an iPhone is reported and left untrusted.
+"""
+import os
+import sys
+import time
+
+ANCS_SERVICE = "7905f431-b5ce-4e99-a40f-4b1e122d00d0"
+CONF = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "omarchy-continuity",
+                    "iphone.conf")
+
+
+def read_conf(path=CONF):
+    out = {}
+    try:
+        with open(path) as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    out[k.strip()] = v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return out
+
+
+def write_conf_value(key, value, path=CONF):
+    """Set KEY=value in the conf file, keeping other lines and comments."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    lines, done = [], False
+    try:
+        with open(path) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        lines = ["# omarchy-continuity: the owner's iPhone (written by omarchy-iphone-pair; edit freely)"]
+    for i, line in enumerate(lines):
+        if line.split("=", 1)[0].strip() == key:
+            lines[i], done = '%s="%s"' % (key, value), True
+    if not done:
+        lines.append('%s="%s"' % (key, value))
+    tmp = path + ".new"
+    with open(tmp, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    os.replace(tmp, path)
+
+
+def looks_like_iphone(name, wanted=""):
+    name = (name or "").replace("’", "'")
+    if wanted:
+        return name == wanted.replace("’", "'")
+    return name.endswith("iPhone")
+
+
+def quit_on_signals(GLib, loop):
+    """SIGTERM/SIGINT end the main loop (GLibUnix on new PyGObject, GLib.unix_signal_add before it)."""
+    try:
+        import gi
+        gi.require_version("GLibUnix", "2.0")
+        from gi.repository import GLibUnix
+        add = GLibUnix.signal_add
+    except (ImportError, ValueError, AttributeError):
+        add = GLib.unix_signal_add
+    for sig in (15, 2):
+        add(GLib.PRIORITY_DEFAULT, sig, lambda: (loop.quit(), False)[1])
+
+
+def main(argv):
+    if "-h" in argv or "--help" in argv:
+        print(__doc__)
+        return 0
+    timeout = 180
+    if "--timeout" in argv:
+        timeout = int(argv[argv.index("--timeout") + 1])
+    import gi
+    gi.require_version("Gio", "2.0")
+    from gi.repository import Gio, GLib
+
+    bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    conf = read_conf()
+    wanted = os.environ.get("IPHONE_NAME", conf.get("IPHONE_NAME", ""))
+
+    def call(path, iface, method, args=None, rtype=None, t=10000):
+        return bus.call_sync("org.bluez", path, iface, method, args, GLib.VariantType(rtype) if rtype else None,
+                             Gio.DBusCallFlags.NONE, t, None)
+
+    def set_prop(path, iface, prop, variant):
+        call(path, "org.freedesktop.DBus.Properties", "Set", GLib.Variant("(ssv)", (iface, prop, variant)))
+
+    objs = call("/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects").unpack()[0]
+    adapter = next((p for p, i in objs.items() if "org.bluez.Adapter1" in i), None)
+    if not adapter:
+        print("no Bluetooth adapter (is bluetooth.service running?)", file=sys.stderr)
+        return 1
+    phones = [(p, i["org.bluez.Device1"]) for p, i in objs.items()
+              if "org.bluez.Device1" in i and i["org.bluez.Device1"].get("Paired")
+              and looks_like_iphone(i["org.bluez.Device1"].get("Name"), wanted)]
+    if "--status" in argv:
+        if not phones:
+            print("no iPhone paired%s" % (" (looking for %r)" % wanted if wanted else ""))
+            return 1
+        for p, d in phones:
+            print("%s: paired, %s, %s" % (d.get("Name"), "trusted" if d.get("Trusted") else "NOT trusted",
+                                          "connected" if d.get("Connected") else "not connected"))
+        return 0
+    if phones and "--again" not in argv:
+        print("already paired: %s (use --again to pair another)" % phones[0][1].get("Name"))
+        return 0
+
+    a = objs[adapter]["org.bluez.Adapter1"]
+    was_discoverable = a.get("Discoverable", False)
+    known_paired = {p for p, i in objs.items() if i.get("org.bluez.Device1", {}).get("Paired")}
+    set_prop(adapter, "org.bluez.Adapter1", "Powered", GLib.Variant("b", True))
+    set_prop(adapter, "org.bluez.Adapter1", "Pairable", GLib.Variant("b", True))
+    set_prop(adapter, "org.bluez.Adapter1", "DiscoverableTimeout", GLib.Variant("u", timeout))
+    set_prop(adapter, "org.bluez.Adapter1", "Discoverable", GLib.Variant("b", True))
+
+    adv_xml = """<node><interface name="org.bluez.LEAdvertisement1"><method name="Release"/>
+      <property name="Type" type="s" access="read"/><property name="SolicitUUIDs" type="as" access="read"/>
+      <property name="Includes" type="as" access="read"/><property name="Discoverable" type="b" access="read"/>
+      </interface></node>"""
+    adv_path = "/org/omarchy/continuity/pair_adv"
+    props = {"Type": GLib.Variant("s", "peripheral"), "SolicitUUIDs": GLib.Variant("as", [ANCS_SERVICE]),
+             "Includes": GLib.Variant("as", ["local-name"]), "Discoverable": GLib.Variant("b", True)}
+    reg = bus.register_object(adv_path, Gio.DBusNodeInfo.new_for_xml(adv_xml).interfaces[0],
+                              lambda c, s, p, i, m, a, inv: inv.return_value(None),
+                              lambda c, s, p, i, prop: props[prop], None)
+    adv_ok = True
+    try:
+        call(adapter, "org.bluez.LEAdvertisingManager1", "RegisterAdvertisement",
+             GLib.Variant("(oa{sv})", (adv_path, {})))
+    except GLib.Error as e:
+        adv_ok = False
+        print("note: LE advertisement not registered (%s); Classic pairing still works" % e.message)
+
+    name = a.get("Alias") or a.get("Name")
+    print("Discoverable as %r for %d s. On the iPhone: Settings > Bluetooth > %s > Pair." % (name, timeout, name))
+    result = {"path": None, "others": []}
+    loop = GLib.MainLoop()
+
+    def check(path):
+        try:
+            d = call(path, "org.freedesktop.DBus.Properties", "GetAll", GLib.Variant("(s)", ("org.bluez.Device1",)),
+                     "(a{sv})").unpack()[0]
+        except GLib.Error:
+            return
+        if not d.get("Paired") or path in known_paired:
+            return
+        known_paired.add(path)
+        if looks_like_iphone(d.get("Name"), wanted):
+            result["path"], result["name"] = path, d.get("Name")
+            loop.quit()
+        else:
+            result["others"].append(d.get("Name") or d.get("Address"))
+            print("warning: %r paired too; it is not an iPhone, left untrusted" % (d.get("Name") or "?"))
+
+    def on_props(c, sender, path, iface, sig, args):
+        ifname, changed, _ = args.unpack()
+        if ifname == "org.bluez.Device1" and ("Paired" in changed or "Name" in changed):
+            check(path)
+
+    def on_added(c, sender, path, iface, sig, args):
+        opath, ifaces = args.unpack()
+        if "org.bluez.Device1" in ifaces:
+            check(opath)
+
+    bus.signal_subscribe("org.bluez", "org.freedesktop.DBus.Properties", "PropertiesChanged", None, None,
+                         Gio.DBusSignalFlags.NONE, on_props)
+    bus.signal_subscribe("org.bluez", "org.freedesktop.DBus.ObjectManager", "InterfacesAdded", None, None,
+                         Gio.DBusSignalFlags.NONE, on_added)
+    GLib.timeout_add_seconds(timeout, loop.quit)
+    quit_on_signals(GLib, loop)
+    loop.run()
+
+    if adv_ok:
+        try:
+            call(adapter, "org.bluez.LEAdvertisingManager1", "UnregisterAdvertisement", GLib.Variant("(o)", (adv_path,)))
+        except GLib.Error:
+            pass
+    bus.unregister_object(reg)
+    if not was_discoverable:
+        try:
+            set_prop(adapter, "org.bluez.Adapter1", "Discoverable", GLib.Variant("b", False))
+        except GLib.Error:
+            pass
+    if not result["path"]:
+        print("no iPhone paired in %d s" % timeout)
+        return 1
+    set_prop(result["path"], "org.bluez.Device1", "Trusted", GLib.Variant("b", True))
+    if not wanted:
+        write_conf_value("IPHONE_NAME", result["name"])
+    print("paired and trusted: %s" % result["name"])
+    print("next: allow 'Share System Notifications' on the iPhone when it asks; for messages turn on")
+    print("      Settings > Bluetooth > (i) next to this Mac > Show Notifications")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

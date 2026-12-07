@@ -1,0 +1,9 @@
+[
+  {"index": 3, "name": "alsa_card.platform-audio-controller", "properties": {"device.api": "alsa"}, "profiles": {"off": {}}, "active_profile": "off"},
+  {"index": 12, "name": "bluez_card.AA_BB_CC_00_00_02", "driver": "module-bluez5-device.c",
+   "properties": {"device.api": "bluez5", "api.bluez5.address": "AA:BB:CC:00:00:02", "device.description": "iPhone"},
+   "profiles": {"off": {"description": "Off", "available": true},
+                "a2dp-source": {"description": "High Fidelity Playback (A2DP Source, codec AAC)", "available": true},
+                "audio-gateway": {"description": "Audio Gateway (HFP)", "available": true}},
+   "active_profile": "a2dp-source"}
+]

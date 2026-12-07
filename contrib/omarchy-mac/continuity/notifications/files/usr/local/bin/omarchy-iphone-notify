@@ -1,0 +1,903 @@
+#!/usr/bin/env python3
+"""omarchy-iphone-notify: the paired iPhone's notifications (ANCS) and now playing (AMS) on the Omarchy desktop.
+
+No Apple ID: this is the Bluetooth LE GATT service iOS offers to watches. The MacBook is the Notification Consumer:
+it subscribes to the iPhone's ANCS service, asks for each notification's app, title and message, and shows it as a
+desktop notification with the iPhone's own actions as buttons (Accept/Decline for calls, Clear, ...). AMS (Apple
+Media Service) becomes an MPRIS player (org.mpris.MediaPlayer2.iphone), so the bar's media widget and the media keys
+(playerctl) show and control what the iPhone plays.
+
+  omarchy-iphone-notify            run (the user service omarchy-iphone-notify.service does this)
+  omarchy-iphone-notify --status   print the iPhone it would use and whether ANCS/AMS are reachable
+
+Settings: ~/.config/omarchy-continuity/iphone.conf (KEY=VALUE), environment wins:
+  IPHONE_NAME=...           Bluetooth name of the iPhone (default: the paired device whose name ends in "iPhone")
+  SHOW_EXISTING=0|1         also show notifications that were already on the iPhone when it connected (default 0)
+  DISMISS_CLEARS_PHONE=0|1  closing a notification on the desktop clears it on the iPhone too (default 0)
+  ADVERTISE=0|1             advertise the ANCS solicitation over LE so the iPhone connects to us (default 1)
+"""
+import os
+import struct
+import sys
+import time
+import logging
+from datetime import datetime
+
+log = logging.getLogger("omarchy-iphone-notify")
+
+# ------------------------------------------------------------------------------------------------ protocol (pure)
+ANCS_SERVICE = "7905f431-b5ce-4e99-a40f-4b1e122d00d0"
+ANCS_NS = "9fbf120d-6301-42d9-8c58-25e699a21dbd"      # Notification Source (notify)
+ANCS_CP = "69d1d8f3-45e1-49a8-9821-9bbdfdaad9d9"      # Control Point (write with response)
+ANCS_DS = "22eac6e9-24d6-4bb5-be44-b36ace7c7bfb"      # Data Source (notify)
+AMS_SERVICE = "89d3502b-0f36-433a-8ef4-c502ad55f8dc"
+AMS_RC = "9b3c81d8-57b1-4a8a-b8df-0e56f7ca51c2"       # Remote Command (write, notify = supported commands)
+AMS_EU = "2f7cabce-808d-411f-9a0c-bb92ba96c102"       # Entity Update (write subscriptions, notify values)
+AMS_EA = "c6b2f38c-23ab-46d8-a6ab-a3a870bbd5d7"       # Entity Attribute (read/write, for truncated values)
+
+EV_ADDED, EV_MODIFIED, EV_REMOVED = 0, 1, 2
+FLAG_SILENT, FLAG_IMPORTANT, FLAG_PREEXISTING, FLAG_POSITIVE, FLAG_NEGATIVE = 1, 2, 4, 8, 16
+CATEGORIES = ["Other", "Incoming call", "Missed call", "Voicemail", "Social", "Schedule", "Email", "News",
+              "Health and fitness", "Business and finance", "Location", "Entertainment"]
+CAT_INCOMING_CALL, CAT_MISSED_CALL, CAT_VOICEMAIL = 1, 2, 3
+CMD_GET_NOTIF_ATTRS, CMD_GET_APP_ATTRS, CMD_PERFORM_ACTION = 0, 1, 2
+A_APP_ID, A_TITLE, A_SUBTITLE, A_MESSAGE, A_MESSAGE_SIZE, A_DATE, A_POS_LABEL, A_NEG_LABEL = range(8)
+ACTION_POSITIVE, ACTION_NEGATIVE = 0, 1
+CP_ERRORS = {0xA0: "unknown command", 0xA1: "invalid command", 0xA2: "invalid parameter", 0xA3: "action failed"}
+# What we ask for each notification: (attribute, max length or None).
+NOTIF_ATTRS = [(A_APP_ID, None), (A_TITLE, 128), (A_SUBTITLE, 128), (A_MESSAGE, 1024), (A_DATE, None),
+               (A_POS_LABEL, None), (A_NEG_LABEL, None)]
+
+# AMS
+AMS_PLAYER, AMS_QUEUE, AMS_TRACK = 0, 1, 2
+PLAYER_NAME, PLAYER_PLAYBACK_INFO, PLAYER_VOLUME = 0, 1, 2
+TRACK_ARTIST, TRACK_ALBUM, TRACK_TITLE, TRACK_DURATION = 0, 1, 2, 3
+RC = {"play": 0, "pause": 1, "toggle": 2, "next": 3, "previous": 4, "volume-up": 5, "volume-down": 6,
+      "repeat": 7, "shuffle": 8, "skip-forward": 9, "skip-backward": 10, "like": 11, "dislike": 12, "bookmark": 13}
+
+
+def parse_notification_source(data):
+    """8-byte Notification Source packet -> dict, or None when malformed."""
+    if len(data) < 8:
+        return None
+    event, flags, cat, count, uid = struct.unpack("<BBBBI", bytes(data[:8]))
+    return {"event": event, "flags": flags, "category": cat, "count": count, "uid": uid}
+
+
+def build_get_notification_attributes(uid, attrs=NOTIF_ATTRS):
+    out = bytearray(struct.pack("<BI", CMD_GET_NOTIF_ATTRS, uid))
+    for attr, maxlen in attrs:
+        out.append(attr)
+        if maxlen is not None:
+            out += struct.pack("<H", maxlen)
+    return bytes(out)
+
+
+def build_get_app_attributes(app_id):
+    return bytes([CMD_GET_APP_ATTRS]) + app_id.encode() + b"\0" + bytes([0])  # 0 = DisplayName
+
+
+def build_perform_action(uid, action):
+    return struct.pack("<BIB", CMD_PERFORM_ACTION, uid, action)
+
+
+def parse_data_source(buf, request):
+    """Try to parse one complete Data Source response for `request` from the front of `buf`.
+
+    request: ("notif", uid, [attr ids]) or ("app", app_id, [attr ids]).
+    Returns (result dict, bytes consumed), or None while more fragments are needed.
+    Raises ValueError when the bytes cannot belong to this request.
+    """
+    if not buf:
+        return None
+    kind, key, attrs = request
+    if kind == "notif":
+        if len(buf) < 5:
+            return None
+        if buf[0] != CMD_GET_NOTIF_ATTRS:
+            raise ValueError("expected a notification attributes response, got command %d" % buf[0])
+        uid = struct.unpack_from("<I", buf, 1)[0]
+        if uid != key:
+            raise ValueError("response for uid %d while waiting for %d" % (uid, key))
+        pos = 5
+    else:
+        if buf[0] != CMD_GET_APP_ATTRS:
+            raise ValueError("expected an app attributes response, got command %d" % buf[0])
+        end = buf.find(b"\0", 1)
+        if end < 0:
+            return None
+        app_id = bytes(buf[1:end]).decode("utf-8", "replace")
+        if app_id != key:
+            raise ValueError("response for app %r while waiting for %r" % (app_id, key))
+        pos = end + 1
+    out = {}
+    for _ in attrs:
+        if len(buf) < pos + 3:
+            return None
+        attr = buf[pos]
+        length = struct.unpack_from("<H", buf, pos + 1)[0]
+        if len(buf) < pos + 3 + length:
+            return None
+        out[attr] = bytes(buf[pos + 3:pos + 3 + length]).decode("utf-8", "replace")
+        pos += 3 + length
+    return {"kind": kind, "key": key, "attrs": out}, pos
+
+
+def parse_ancs_date(s):
+    """ANCS dates are yyyyMMdd'T'HHmmSS in the iPhone's local time."""
+    try:
+        return datetime.strptime(s, "%Y%m%dT%H%M%S")
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_entity_update(data):
+    """AMS Entity Update notification -> (entity, attribute, truncated, value)."""
+    if len(data) < 3:
+        return None
+    return data[0], data[1], bool(data[2] & 1), bytes(data[3:]).decode("utf-8", "replace")
+
+
+def parse_playback_info(value):
+    """'state,rate,elapsed' -> (state, rate, elapsed seconds). state: 0 paused, 1 playing, 2 rewinding, 3 ffwd."""
+    try:
+        state, rate, elapsed = value.split(",")
+        return int(state), float(rate or 0), float(elapsed or 0)
+    except ValueError:
+        return 0, 0.0, 0.0
+
+
+def body_escape(s):
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+# App icons: ANCS sends only the bundle id. Freedesktop / common theme names, first one present wins.
+APP_ICONS = {
+    "com.apple.MobileSMS": ["internet-chat", "mail-message-new"],
+    "com.apple.mobilephone": ["call-start", "phone"],
+    "com.apple.facetime": ["camera-web", "call-start"],
+    "com.apple.mobilemail": ["mail-unread", "internet-mail"],
+    "com.apple.mobilecal": ["x-office-calendar", "office-calendar"],
+    "com.apple.reminders": ["appointment-soon", "x-office-calendar"],
+    "com.apple.mobiletimer": ["alarm-clock", "appointment-soon"],
+    "com.apple.Passbook": ["wallet-open", "money"],
+    "com.apple.Health": ["emblem-favorite"],
+    "com.apple.findmy": ["find-location", "mark-location"],
+    "net.whatsapp.WhatsApp": ["whatsapp", "internet-chat"],
+    "ph.telegra.Telegraph": ["telegram", "internet-chat"],
+    "org.whispersystems.signal": ["signal-desktop", "internet-chat"],
+    "com.tinyspeck.chatlyio": ["slack", "internet-chat"],
+    "com.google.Gmail": ["gmail", "internet-mail"],
+    "com.microsoft.Office.Outlook": ["ms-outlook", "internet-mail"],
+    "com.burbn.instagram": ["instagram", "internet-chat"],
+    "com.facebook.Messenger": ["messengerfordesktop", "internet-chat"],
+    "com.hammerandchisel.discord": ["discord", "internet-chat"],
+}
+CATEGORY_ICONS = {1: "call-start", 2: "call-missed", 3: "call-start", 4: "internet-chat", 5: "x-office-calendar",
+                  6: "internet-mail", 7: "internet-news-reader", 8: "emblem-favorite", 9: "money",
+                  10: "mark-location", 11: "applications-multimedia"}
+
+
+def icon_for(app_id, category, have_icon):
+    for name in APP_ICONS.get(app_id, []):
+        if have_icon(name):
+            return name
+    name = CATEGORY_ICONS.get(category)
+    if name and have_icon(name):
+        return name
+    return "phone" if have_icon("phone") else "smartphone"
+
+
+# ------------------------------------------------------------------------------------------------ ANCS logic
+class AncsSession:
+    """Transport-agnostic ANCS consumer. write_cp(bytes, on_error) sends to the Control Point; desktop shows."""
+
+    def __init__(self, write_cp, desktop, settings, app_names=None, call_handled_elsewhere=lambda: False,
+                 now=time.monotonic):
+        self.write_cp = write_cp
+        self.desktop = desktop
+        self.settings = settings
+        self.app_names = app_names if app_names is not None else {}
+        self.call_handled_elsewhere = call_handled_elsewhere
+        self.now = now
+        self.queue = []          # pending requests (kind, key, attrs)
+        self.current = None      # the request whose response we are reading
+        self.sent_at = 0.0
+        self.buf = bytearray()
+        self.meta = {}           # uid -> NS packet dict
+        self.pending_app = {}    # app_id -> [notification dicts waiting for the display name]
+        self.shown = {}          # uid -> desktop id
+        self.by_desktop = {}     # desktop id -> uid
+
+    # -- Notification Source
+    def on_notification_source(self, data):
+        ns = parse_notification_source(data)
+        if ns is None:
+            log.warning("short Notification Source packet: %s", bytes(data).hex())
+            return
+        uid = ns["uid"]
+        if ns["event"] == EV_REMOVED:
+            self.meta.pop(uid, None)
+            self.queue = [r for r in self.queue if not (r[0] == "notif" and r[1] == uid)]
+            did = self.shown.pop(uid, None)
+            if did is not None:
+                self.by_desktop.pop(did, None)
+                self.desktop.close(did)
+            return
+        if ns["flags"] & FLAG_PREEXISTING and not self.settings.get("SHOW_EXISTING") == "1":
+            return
+        if ns["category"] == CAT_INCOMING_CALL and self.call_handled_elsewhere():
+            log.info("incoming call %d left to the hands-free (HFP) link", uid)
+            return
+        self.meta[uid] = ns
+        self._enqueue(("notif", uid, [a for a, _ in NOTIF_ATTRS]))
+
+    def _enqueue(self, request):
+        if request in self.queue or request == self.current:
+            return
+        self.queue.append(request)
+        self._pump()
+
+    def _pump(self):
+        if self.current is not None:
+            if self.now() - self.sent_at < 5.0:
+                return
+            log.warning("no Data Source answer for %s in 5 s; moving on", self.current[:2])
+            self.current, self.buf = None, bytearray()
+        if not self.queue:
+            return
+        self.current = self.queue.pop(0)
+        self.sent_at = self.now()
+        kind, key, _ = self.current
+        pkt = build_get_notification_attributes(key) if kind == "notif" else build_get_app_attributes(key)
+        self.write_cp(pkt, self._cp_error)
+
+    def _cp_error(self, err):
+        log.warning("Control Point write for %s failed: %s", self.current and self.current[:2], err)
+        self.current, self.buf = None, bytearray()
+        self._pump()
+
+    def tick(self):
+        """Called periodically: recovers from a lost response."""
+        self._pump()
+
+    # -- Data Source
+    def on_data_source(self, data):
+        if self.current is None:
+            log.debug("Data Source bytes with no request outstanding: %s", bytes(data).hex())
+            return
+        self.buf += bytes(data)
+        try:
+            parsed = parse_data_source(self.buf, self.current)
+        except ValueError as e:
+            log.warning("Data Source: %s", e)
+            self.current, self.buf = None, bytearray()
+            self._pump()
+            return
+        if parsed is None:
+            return
+        result, used = parsed
+        del self.buf[:used]
+        self.current = None
+        if result["kind"] == "notif":
+            self._got_notification(result["key"], result["attrs"])
+        else:
+            self._got_app(result["key"], result["attrs"].get(0, ""))
+        self._pump()
+
+    def _got_notification(self, uid, attrs):
+        ns = self.meta.get(uid)
+        if ns is None:  # removed while we were asking
+            return
+        n = dict(ns)
+        n.update({"app_id": attrs.get(A_APP_ID, ""), "title": attrs.get(A_TITLE, ""),
+                  "subtitle": attrs.get(A_SUBTITLE, ""), "message": attrs.get(A_MESSAGE, ""),
+                  "date": parse_ancs_date(attrs.get(A_DATE, "")),
+                  "positive": attrs.get(A_POS_LABEL, "") if ns["flags"] & FLAG_POSITIVE else "",
+                  "negative": attrs.get(A_NEG_LABEL, "") if ns["flags"] & FLAG_NEGATIVE else ""})
+        app = n["app_id"]
+        if app and app not in self.app_names:
+            self.pending_app.setdefault(app, []).append(n)
+            self._enqueue(("app", app, [0]))
+            return
+        self._show(n)
+
+    def _got_app(self, app_id, name):
+        self.app_names[app_id] = name or app_id.rsplit(".", 1)[-1]
+        for n in self.pending_app.pop(app_id, []):
+            if n["uid"] in self.meta:
+                self._show(n)
+
+    def _show(self, n):
+        fallback = CATEGORIES[n["category"]] if n["category"] < len(CATEGORIES) else "iPhone"
+        n["app_name"] = self.app_names.get(n["app_id"]) or fallback
+        did = self.desktop.show(n, replaces=self.shown.get(n["uid"], 0))
+        if did:
+            old = self.shown.get(n["uid"])
+            if old is not None and old != did:
+                self.by_desktop.pop(old, None)
+            self.shown[n["uid"]] = did
+            self.by_desktop[did] = n["uid"]
+
+    # -- desktop side
+    def on_desktop_action(self, did, action):
+        uid = self.by_desktop.get(did)
+        if uid is None:
+            return False
+        if action in ("positive", "negative"):
+            self.write_cp(build_perform_action(uid, ACTION_POSITIVE if action == "positive" else ACTION_NEGATIVE),
+                          lambda e: log.warning("action %s on %d failed: %s", action, uid, e))
+            return True
+        return False
+
+    def on_desktop_closed(self, did, reason):
+        uid = self.by_desktop.pop(did, None)
+        if uid is None:
+            return
+        self.shown.pop(uid, None)
+        ns = self.meta.get(uid)
+        if reason == 2 and self.settings.get("DISMISS_CLEARS_PHONE") == "1" and ns and ns["flags"] & FLAG_NEGATIVE \
+                and ns["category"] not in (CAT_INCOMING_CALL,):
+            self.write_cp(build_perform_action(uid, ACTION_NEGATIVE), lambda e: None)
+
+    def detach(self):
+        self.queue, self.current, self.buf = [], None, bytearray()
+
+
+def notification_view(n):
+    """What the desktop shows for one ANCS notification: (summary, body, actions, urgency, resident)."""
+    title = n.get("title") or n.get("app_name") or "iPhone"
+    lines = [x for x in (n.get("subtitle"), n.get("message")) if x]
+    if n["category"] == CAT_INCOMING_CALL:
+        summary = "Incoming call: %s" % title
+        body = n.get("message") or n.get("subtitle") or "iPhone"
+        urgency, resident = 2, True
+    else:
+        summary = title
+        body = "\n".join(lines)
+        urgency = 0 if n["flags"] & FLAG_SILENT else (2 if n["flags"] & FLAG_IMPORTANT else 1)
+        resident = False
+    actions = []
+    if n.get("positive"):
+        actions += ["positive", n["positive"]]
+    if n.get("negative"):
+        actions += ["negative", n["negative"]]
+    return summary, body_escape(body), actions, urgency, resident
+
+
+# ------------------------------------------------------------------------------------------------ AMS logic
+class AmsState:
+    """Now-playing state from AMS Entity Update notifications."""
+
+    def __init__(self, now=time.monotonic):
+        self.now = now
+        self.player = ""
+        self.state, self.rate, self.elapsed, self.at = 0, 0.0, 0.0, now()
+        self.volume = 0.0
+        self.artist = self.album = self.title = ""
+        self.duration = 0.0
+        self.commands = set()
+        self.track_no = 0
+
+    def update(self, entity, attr, value):
+        """Returns the set of MPRIS property names that changed."""
+        changed = set()
+        if entity == AMS_PLAYER:
+            if attr == PLAYER_NAME:
+                self.player = value
+                changed.add("Identity")
+            elif attr == PLAYER_PLAYBACK_INFO:
+                self.state, self.rate, self.elapsed = parse_playback_info(value)
+                self.at = self.now()
+                changed |= {"PlaybackStatus", "Rate"}
+            elif attr == PLAYER_VOLUME:
+                try:
+                    self.volume = float(value)
+                except ValueError:
+                    pass
+                changed.add("Volume")
+        elif entity == AMS_TRACK:
+            if attr == TRACK_ARTIST:
+                self.artist = value
+            elif attr == TRACK_ALBUM:
+                self.album = value
+            elif attr == TRACK_TITLE:
+                if value != self.title:
+                    self.track_no += 1
+                self.title = value
+            elif attr == TRACK_DURATION:
+                try:
+                    self.duration = float(value or 0)
+                except ValueError:
+                    self.duration = 0.0
+            changed.add("Metadata")
+        return changed
+
+    def playback_status(self):
+        return "Playing" if self.state in (1, 2, 3) else ("Paused" if self.title else "Stopped")
+
+    def position_us(self):
+        pos = self.elapsed + (self.rate * (self.now() - self.at) if self.state == 1 else 0.0)
+        if self.duration:
+            pos = min(pos, self.duration)
+        return int(max(pos, 0.0) * 1e6)
+
+
+def ams_entity_subscriptions():
+    """Entity Update writes that subscribe to everything we show."""
+    return [bytes([AMS_TRACK, TRACK_ARTIST, TRACK_ALBUM, TRACK_TITLE, TRACK_DURATION]),
+            bytes([AMS_PLAYER, PLAYER_NAME, PLAYER_PLAYBACK_INFO, PLAYER_VOLUME])]
+
+
+# ------------------------------------------------------------------------------------------------ settings
+def load_settings(path=None):
+    path = path or os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")),
+                                "omarchy-continuity", "iphone.conf")
+    out = {"SHOW_EXISTING": "0", "DISMISS_CLEARS_PHONE": "0", "ADVERTISE": "1", "IPHONE_NAME": ""}
+    try:
+        with open(path) as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    out[k.strip()] = v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    for k in list(out):
+        if k in os.environ:
+            out[k] = os.environ[k]
+    return out
+
+
+def is_iphone(props, wanted_name):
+    """A BlueZ Device1 property dict is the owner's iPhone: paired, and named as configured (or '... iPhone')."""
+    if not props.get("Paired"):
+        return False
+    name = (props.get("Name") or props.get("Alias") or "").replace("’", "'")
+    if wanted_name:
+        return name == wanted_name.replace("’", "'")
+    return name.endswith("iPhone")
+
+
+# ------------------------------------------------------------------------------------------------ D-Bus glue
+def quit_on_signals(GLib, loop):
+    """SIGTERM/SIGINT end the main loop (GLibUnix on new PyGObject, GLib.unix_signal_add before it)."""
+    try:
+        import gi
+        gi.require_version("GLibUnix", "2.0")
+        from gi.repository import GLibUnix
+        add = GLibUnix.signal_add
+    except (ImportError, ValueError, AttributeError):
+        add = GLib.unix_signal_add
+    for sig in (15, 2):
+        add(GLib.PRIORITY_DEFAULT, sig, lambda: (loop.quit(), False)[1])
+
+
+def main_loop(settings, status_only=False):
+    import gi
+    gi.require_version("Gio", "2.0")
+    from gi.repository import Gio, GLib
+
+    sysbus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    sesbus = None if status_only else Gio.bus_get_sync(Gio.BusType.SESSION, None)
+
+    def call(bus, dest, path, iface, method, args=None, rtype=None, timeout=10000):
+        return bus.call_sync(dest, path, iface, method, args, GLib.VariantType(rtype) if rtype else None,
+                             Gio.DBusCallFlags.NONE, timeout, None)
+
+    def call_async(bus, dest, path, iface, method, args=None, done=None, timeout=25000):
+        def cb(conn, res):
+            try:
+                r = conn.call_finish(res)
+                if done:
+                    done(None, r)
+            except GLib.Error as e:
+                if done:
+                    done(e.message, None)
+                else:
+                    log.warning("%s.%s on %s: %s", iface, method, path, e.message)
+        bus.call(dest, path, iface, method, args, None, Gio.DBusCallFlags.NONE, timeout, None, cb)
+
+    def managed_objects():
+        r = call(sysbus, "org.bluez", "/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects")
+        return r.unpack()[0]
+
+    objects = managed_objects()
+
+    def find_iphone():
+        for path, ifaces in objects.items():
+            dev = ifaces.get("org.bluez.Device1")
+            if dev and is_iphone(dev, settings.get("IPHONE_NAME")):
+                return path, dev
+        return None, None
+
+    def chars_of(dev_path):
+        services, chars = {}, {}
+        for path, ifaces in objects.items():
+            if not path.startswith(dev_path + "/"):
+                continue
+            s = ifaces.get("org.bluez.GattService1")
+            if s:
+                services[path] = s["UUID"].lower()
+            c = ifaces.get("org.bluez.GattCharacteristic1")
+            if c:
+                chars[c["UUID"].lower()] = path
+        return set(services.values()), chars
+
+    if status_only:
+        path, dev = find_iphone()
+        if not path:
+            print("iPhone: not paired (run omarchy-iphone-pair)")
+            return 1
+        le = objects[path].get("org.bluez.Bearer.LE1", {})
+        br = objects[path].get("org.bluez.Bearer.BREDR1", {})
+        svcs, _ = chars_of(path)
+        print("iPhone: %s (%s)" % (dev.get("Name"), "connected" if dev.get("Connected") else "not connected"))
+        print("  LE link: %s   BR/EDR link: %s" % ("up" if le.get("Connected") else "down",
+                                                   "up" if br.get("Connected") else "down"))
+        print("  ANCS (notifications): %s" % ("found" if ANCS_SERVICE in svcs else "not seen"))
+        print("  AMS (now playing): %s" % ("found" if AMS_SERVICE in svcs else "not seen"))
+        return 0
+
+    # ---- desktop notifications
+    icon_cache = {}
+    icon_dirs = [os.path.expanduser("~/.local/share/icons"), "/usr/share/icons", "/usr/share/pixmaps"]
+
+    def have_icon(name):
+        if name not in icon_cache:
+            found = False
+            for root in icon_dirs:
+                if found or not os.path.isdir(root):
+                    continue
+                if os.path.exists(os.path.join(root, name + ".png")) or os.path.exists(
+                        os.path.join(root, name + ".svg")):
+                    found = True
+                    break
+                for theme in os.listdir(root):
+                    tdir = os.path.join(root, theme)
+                    if not os.path.isdir(tdir):
+                        continue
+                    for sub, _dirs, files in os.walk(tdir):
+                        if name + ".svg" in files or name + ".png" in files:
+                            found = True
+                            break
+                    if found:
+                        break
+            icon_cache[name] = found
+        return icon_cache[name]
+
+    class Desktop:
+        def __init__(self):
+            self.on_action = lambda did, key: None
+            self.on_closed = lambda did, reason: None
+            sesbus.signal_subscribe("org.freedesktop.Notifications", "org.freedesktop.Notifications",
+                                    "ActionInvoked", "/org/freedesktop/Notifications", None,
+                                    Gio.DBusSignalFlags.NONE,
+                                    lambda c, s, p, i, m, args: self.on_action(*args.unpack()))
+            sesbus.signal_subscribe("org.freedesktop.Notifications", "org.freedesktop.Notifications",
+                                    "NotificationClosed", "/org/freedesktop/Notifications", None,
+                                    Gio.DBusSignalFlags.NONE,
+                                    lambda c, s, p, i, m, args: self.on_closed(*args.unpack()))
+
+        def notify(self, app, replaces, icon, summary, body, actions, urgency, resident, timeout=-1, category=""):
+            hints = {"urgency": GLib.Variant("y", urgency), "desktop-entry": GLib.Variant("s", "omarchy-iphone")}
+            if resident:
+                hints["resident"] = GLib.Variant("b", True)
+            if category:
+                hints["category"] = GLib.Variant("s", category)
+            try:
+                r = call(sesbus, "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+                         "org.freedesktop.Notifications", "Notify",
+                         GLib.Variant("(susssasa{sv}i)", (app, replaces, icon, summary, body, actions, hints,
+                                                          timeout)), "(u)")
+                return r.unpack()[0]
+            except GLib.Error as e:
+                log.warning("Notify failed: %s", e.message)
+                return 0
+
+        def show(self, n, replaces=0):
+            summary, body, actions, urgency, resident = notification_view(n)
+            icon = icon_for(n.get("app_id", ""), n["category"], have_icon)
+            app = "%s (iPhone)" % n.get("app_name", "iPhone")
+            return self.notify(app, replaces, icon, summary, body, actions, urgency, resident,
+                               timeout=0 if resident else -1,
+                               category="call.incoming" if n["category"] == CAT_INCOMING_CALL else "")
+
+        def close(self, did):
+            call_async(sesbus, "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+                       "org.freedesktop.Notifications", "CloseNotification", GLib.Variant("(u)", (did,)),
+                       done=lambda e, r: None)
+
+    desktop = Desktop()
+
+    def hfp_has_gateway():
+        """True when the iPhone's hands-free link (PipeWire telephony) is up: omarchy-iphone-calls shows calls."""
+        try:
+            r = call(sesbus, "org.pipewire.Telephony", "/org/pipewire/Telephony",
+                     "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", timeout=1000)
+            return any("org.pipewire.Telephony.AudioGateway1" in i for i in r.unpack()[0].values())
+        except GLib.Error:
+            return False
+
+    # ---- MPRIS for AMS
+    MPRIS_XML = """<node>
+      <interface name="org.mpris.MediaPlayer2">
+        <method name="Raise"/><method name="Quit"/>
+        <property name="CanQuit" type="b" access="read"/><property name="CanRaise" type="b" access="read"/>
+        <property name="HasTrackList" type="b" access="read"/><property name="Identity" type="s" access="read"/>
+        <property name="DesktopEntry" type="s" access="read"/>
+        <property name="SupportedUriSchemes" type="as" access="read"/>
+        <property name="SupportedMimeTypes" type="as" access="read"/>
+      </interface>
+      <interface name="org.mpris.MediaPlayer2.Player">
+        <method name="Next"/><method name="Previous"/><method name="Pause"/><method name="PlayPause"/>
+        <method name="Stop"/><method name="Play"/>
+        <method name="Seek"><arg direction="in" name="Offset" type="x"/></method>
+        <method name="SetPosition"><arg direction="in" name="TrackId" type="o"/><arg direction="in" name="Position" type="x"/></method>
+        <method name="OpenUri"><arg direction="in" name="Uri" type="s"/></method>
+        <signal name="Seeked"><arg name="Position" type="x"/></signal>
+        <property name="PlaybackStatus" type="s" access="read"/><property name="Rate" type="d" access="read"/>
+        <property name="Metadata" type="a{sv}" access="read"/><property name="Volume" type="d" access="readwrite"/>
+        <property name="Position" type="x" access="read"/><property name="MinimumRate" type="d" access="read"/>
+        <property name="MaximumRate" type="d" access="read"/><property name="CanGoNext" type="b" access="read"/>
+        <property name="CanGoPrevious" type="b" access="read"/><property name="CanPlay" type="b" access="read"/>
+        <property name="CanPause" type="b" access="read"/><property name="CanSeek" type="b" access="read"/>
+        <property name="CanControl" type="b" access="read"/>
+      </interface>
+    </node>"""
+    mpris_info = Gio.DBusNodeInfo.new_for_xml(MPRIS_XML)
+
+    class Mpris:
+        def __init__(self):
+            self.state = AmsState()
+            self.send = None
+            self.reg = []
+            self.owner = 0
+
+        def start(self, send):
+            self.state = AmsState()
+            self.send = send
+            if self.owner:
+                return
+            for iface in mpris_info.interfaces:
+                self.reg.append(sesbus.register_object("/org/mpris/MediaPlayer2", iface, self._method,
+                                                       self._get, self._set))
+            self.owner = Gio.bus_own_name_on_connection(sesbus, "org.mpris.MediaPlayer2.iphone",
+                                                        Gio.BusNameOwnerFlags.NONE, None, None)
+
+        def stop(self):
+            if self.owner:
+                Gio.bus_unown_name(self.owner)
+                self.owner = 0
+            for r in self.reg:
+                sesbus.unregister_object(r)
+            self.reg, self.send = [], None
+
+        def _cmd(self, name):
+            if self.send:
+                self.send(bytes([RC[name]]))
+
+        def _method(self, conn, sender, path, iface, method, params, inv):
+            m = {"Next": "next", "Previous": "previous", "Pause": "pause", "Play": "play",
+                 "PlayPause": "toggle", "Stop": "pause"}
+            if method in m:
+                self._cmd(m[method])
+            elif method == "Seek":
+                off = params.unpack()[0]
+                self._cmd("skip-forward" if off > 0 else "skip-backward")
+            inv.return_value(None)
+
+        def _get(self, conn, sender, path, iface, prop):
+            s = self.state
+            v = {"CanQuit": ("b", False), "CanRaise": ("b", False), "HasTrackList": ("b", False),
+                 "Identity": ("s", "iPhone" + (" - " + s.player if s.player else "")),
+                 "DesktopEntry": ("s", "omarchy-iphone"), "SupportedUriSchemes": ("as", []),
+                 "SupportedMimeTypes": ("as", []), "PlaybackStatus": ("s", s.playback_status()),
+                 "Rate": ("d", s.rate or 1.0), "Volume": ("d", s.volume), "Position": ("x", s.position_us()),
+                 "MinimumRate": ("d", 1.0), "MaximumRate": ("d", 1.0), "CanGoNext": ("b", True),
+                 "CanGoPrevious": ("b", True), "CanPlay": ("b", True), "CanPause": ("b", True),
+                 "CanSeek": ("b", False), "CanControl": ("b", True)}
+            if prop == "Metadata":
+                md = {"mpris:trackid": GLib.Variant("o", "/org/omarchy/iphone/track/%d" % s.track_no)}
+                if s.title:
+                    md["xesam:title"] = GLib.Variant("s", s.title)
+                if s.artist:
+                    md["xesam:artist"] = GLib.Variant("as", [s.artist])
+                if s.album:
+                    md["xesam:album"] = GLib.Variant("s", s.album)
+                if s.duration:
+                    md["mpris:length"] = GLib.Variant("x", int(s.duration * 1e6))
+                return GLib.Variant("a{sv}", md)
+            t, val = v[prop]
+            return GLib.Variant(t, val)
+
+        def _set(self, conn, sender, path, iface, prop, value):
+            if prop == "Volume":
+                self._cmd("volume-up" if value.unpack() > self.state.volume else "volume-down")
+            return True
+
+        def on_update(self, data):
+            u = parse_entity_update(data)
+            if not u:
+                return
+            entity, attr, truncated, value = u
+            changed = self.state.update(entity, attr, value)
+            if not changed or not self.owner:
+                return
+            props = {}
+            for p in changed:
+                iface = "org.mpris.MediaPlayer2" if p == "Identity" else "org.mpris.MediaPlayer2.Player"
+                if iface == "org.mpris.MediaPlayer2.Player":
+                    props[p] = self._get(None, None, None, iface, p)
+            if props:
+                sesbus.emit_signal(None, "/org/mpris/MediaPlayer2", "org.freedesktop.DBus.Properties",
+                                   "PropertiesChanged",
+                                   GLib.Variant("(sa{sv}as)", ("org.mpris.MediaPlayer2.Player", props, [])))
+
+    mpris = Mpris()
+
+    # ---- LE advertisement: solicit ANCS so the iPhone connects to us (how watches do it)
+    ADV_XML = """<node><interface name="org.bluez.LEAdvertisement1">
+      <method name="Release"/>
+      <property name="Type" type="s" access="read"/><property name="SolicitUUIDs" type="as" access="read"/>
+      <property name="Includes" type="as" access="read"/><property name="Discoverable" type="b" access="read"/>
+    </interface></node>"""
+    adv_path = "/org/omarchy/continuity/ancs_adv"
+    adv_state = {"registered": False, "obj": 0}
+
+    def adv_get(conn, sender, path, iface, prop):
+        return {"Type": GLib.Variant("s", "peripheral"), "SolicitUUIDs": GLib.Variant("as", [ANCS_SERVICE]),
+                "Includes": GLib.Variant("as", ["local-name"]), "Discoverable": GLib.Variant("b", False)}[prop]
+
+    def adv_method(conn, sender, path, iface, method, params, inv):
+        adv_state["registered"] = False
+        inv.return_value(None)
+
+    def advertise():
+        if settings.get("ADVERTISE") != "1" or adv_state["registered"]:
+            return
+        if not adv_state["obj"]:
+            info = Gio.DBusNodeInfo.new_for_xml(ADV_XML).interfaces[0]
+            adv_state["obj"] = sysbus.register_object(adv_path, info, adv_method, adv_get, None)
+
+        def done(err, r):
+            if err:
+                log.warning("LE advertisement not registered: %s", err)
+            else:
+                adv_state["registered"] = True
+                log.info("advertising the ANCS solicitation over LE")
+        call_async(sysbus, "org.bluez", "/org/bluez/hci0", "org.bluez.LEAdvertisingManager1",
+                   "RegisterAdvertisement", GLib.Variant("(oa{sv})", (adv_path, {})), done=done)
+
+    # ---- the iPhone link
+    st = {"dev": None, "ancs": None, "ams": False, "notify_paths": {}, "le_try": 0.0, "attaching": False}
+
+    def write_char(path, data, on_error=None, kind="request"):
+        call_async(sysbus, "org.bluez", path, "org.bluez.GattCharacteristic1", "WriteValue",
+                   GLib.Variant("(aya{sv})", (data, {"type": GLib.Variant("s", kind)})),
+                   done=lambda e, r: (on_error(e) if e and on_error else None))
+
+    def start_notify(path, handler):
+        st["notify_paths"][path] = handler
+        call_async(sysbus, "org.bluez", path, "org.bluez.GattCharacteristic1", "StartNotify",
+                   done=lambda e, r: log.warning("StartNotify %s: %s", path.rsplit("/", 2)[-2:], e) if e else None)
+
+    def attach(dev_path):
+        svcs, chars = chars_of(dev_path)
+        if st["ancs"] is None and ANCS_SERVICE in svcs and all(u in chars for u in (ANCS_NS, ANCS_CP, ANCS_DS)):
+            cp = chars[ANCS_CP]
+            sess = AncsSession(lambda data, err: write_char(cp, data, err), desktop, settings,
+                               call_handled_elsewhere=hfp_has_gateway)
+            st["ancs"] = sess
+            desktop.on_action = lambda did, key: sess.on_desktop_action(did, key)
+            desktop.on_closed = lambda did, reason: sess.on_desktop_closed(did, reason)
+            # Data Source first, so no response is lost (Apple's ANCS spec).
+            start_notify(chars[ANCS_DS], sess.on_data_source)
+            start_notify(chars[ANCS_NS], sess.on_notification_source)
+            log.info("ANCS attached: iPhone notifications on")
+        if not st["ams"] and AMS_SERVICE in svcs and all(u in chars for u in (AMS_RC, AMS_EU)):
+            st["ams"] = True
+            rc, eu = chars[AMS_RC], chars[AMS_EU]
+            mpris.start(lambda data: write_char(rc, data))
+            start_notify(eu, mpris.on_update)
+            start_notify(rc, lambda data: None)  # supported-commands list; not needed for MPRIS
+            for sub in ams_entity_subscriptions():
+                write_char(eu, sub)
+            log.info("AMS attached: iPhone now playing on MPRIS (org.mpris.MediaPlayer2.iphone)")
+
+    def detach():
+        if st["ancs"]:
+            st["ancs"].detach()
+            log.info("ANCS detached")
+        if st["ams"]:
+            mpris.stop()
+            log.info("AMS detached")
+        st.update(ancs=None, ams=False, notify_paths={})
+
+    def reconcile():
+        path, dev = find_iphone()
+        if path != st["dev"]:
+            detach()
+            st["dev"] = path
+            if path:
+                log.info("using %s (%s)", dev.get("Name"), path)
+        if not path:
+            return
+        if dev.get("Connected") and dev.get("ServicesResolved"):
+            attach(path)
+        elif st["ancs"] or st["ams"]:
+            detach()
+        le = objects[path].get("org.bluez.Bearer.LE1")
+        # BR/EDR alone (calls, PAN) does not carry ANCS: bring the LE link up too. BlueZ resolves the iPhone's
+        # private address with the key from pairing; this is a passive, accept-list connection to that one device.
+        if le is not None and not le.get("Connected") and time.monotonic() - st["le_try"] > 120:
+            st["le_try"] = time.monotonic()
+            call_async(sysbus, "org.bluez", path, "org.bluez.Bearer.LE1", "Connect",
+                       done=lambda e, r: log.info("LE connect: %s", e or "ok"), timeout=60000)
+
+    def on_props(conn, sender, path, iface, signal, args):
+        ifname, changed, invalidated = args.unpack()
+        if path in objects and ifname in objects[path]:
+            objects[path][ifname].update(changed)
+        if ifname == "org.bluez.GattCharacteristic1" and "Value" in changed:
+            h = st["notify_paths"].get(path)
+            if h:
+                h(bytes(changed["Value"]))
+            return
+        if ifname in ("org.bluez.Device1", "org.bluez.Bearer.LE1", "org.bluez.Bearer.BREDR1"):
+            reconcile()
+
+    def on_added(conn, sender, path, iface, signal, args):
+        opath, ifaces = args.unpack()
+        objects.setdefault(opath, {}).update(ifaces)
+        if "org.bluez.GattCharacteristic1" in ifaces or "org.bluez.Device1" in ifaces:
+            GLib.idle_add(lambda: (reconcile(), False)[1])
+        if "org.bluez.LEAdvertisingManager1" in ifaces:  # bluetoothd restarted
+            adv_state["registered"] = False
+            advertise()
+
+    def on_removed(conn, sender, path, iface, signal, args):
+        opath, ifaces = args.unpack()
+        if opath in objects:
+            for i in ifaces:
+                objects[opath].pop(i, None)
+            if not objects[opath]:
+                del objects[opath]
+        if st["dev"] and (opath == st["dev"] or opath.startswith(st["dev"] + "/")):
+            reconcile()
+
+    sysbus.signal_subscribe("org.bluez", "org.freedesktop.DBus.Properties", "PropertiesChanged", None, None,
+                            Gio.DBusSignalFlags.NONE, on_props)
+    sysbus.signal_subscribe("org.bluez", "org.freedesktop.DBus.ObjectManager", "InterfacesAdded", None, None,
+                            Gio.DBusSignalFlags.NONE, on_added)
+    sysbus.signal_subscribe("org.bluez", "org.freedesktop.DBus.ObjectManager", "InterfacesRemoved", None, None,
+                            Gio.DBusSignalFlags.NONE, on_removed)
+
+    def tick():
+        if st["ancs"]:
+            st["ancs"].tick()
+        reconcile()
+        return True
+
+    advertise()
+    reconcile()
+    GLib.timeout_add_seconds(5, tick)
+    loop = GLib.MainLoop()
+    quit_on_signals(GLib, loop)
+    loop.run()
+    detach()
+    return 0
+
+
+def main(argv):
+    logging.basicConfig(level=logging.DEBUG if os.environ.get("DEBUG") else logging.INFO,
+                        format="%(levelname)s %(message)s")
+    settings = load_settings()
+    if "-h" in argv or "--help" in argv:
+        print(__doc__)
+        return 0
+    return main_loop(settings, status_only="--status" in argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

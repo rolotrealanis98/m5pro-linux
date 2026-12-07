@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+# omarchy-iphone-hotspot - join the iPhone's Personal Hotspot in one step: Wi-Fi first, Bluetooth (PAN) if the
+# hotspot's Wi-Fi is not in range or not set up. NetworkManager does the work; nothing here needs root.
+#
+#   omarchy-iphone-hotspot [connect]        Wi-Fi (saved password) or Bluetooth tethering, whichever comes up
+#   omarchy-iphone-hotspot disconnect
+#   omarchy-iphone-hotspot status [--json]
+#   omarchy-iphone-hotspot set-password     save the hotspot's Wi-Fi password (asks; Settings > Personal Hotspot)
+#
+# The hotspot's network name is the iPhone's name unless HOTSPOT_SSID is set. Settings: IPHONE_NAME, HOTSPOT_SSID,
+# HOTSPOT_WIFI_WAIT (seconds to look for the network, default 12) in ~/.config/omarchy-continuity/iphone.conf.
+# Without an Apple ID the iPhone only shows its hotspot while Settings > Personal Hotspot has "Allow Others to
+# Join" on (or that screen is open); Bluetooth tethering needs the same switch.
+set -uo pipefail
+
+WIFI_CON="iPhone hotspot"
+BT_CON="iPhone hotspot (Bluetooth)"
+CONF=${XDG_CONFIG_HOME:-$HOME/.config}/omarchy-continuity/iphone.conf
+
+conf_get() {  # KEY -> value from the environment, else the conf file
+  local k=$1 v
+  v=${!k:-}
+  if [ -z "$v" ] && [ -r "$CONF" ]; then
+    v=$(sed -n "s/^[[:space:]]*$k[[:space:]]*=[[:space:]]*//p" "$CONF" | tail -1)
+    v=${v%\"}; v=${v#\"}; v=${v%\'}; v=${v#\'}
+  fi
+  printf '%s' "$v"
+}
+
+say() {  # summary body [urgency]
+  printf '%s: %s\n' "$1" "$2"
+  command -v notify-send >/dev/null && notify-send -a "iPhone hotspot" -i network-wireless-hotspot \
+    -u "${3:-normal}" "$1" "$2" >/dev/null 2>&1 || true
+}
+
+norm() { printf '%s' "$1" | sed "s/\xe2\x80\x99/'/g"; }  # curly apostrophe == straight one
+
+iphone_line() {  # "ADDRESS NAME" of the paired iPhone
+  local want; want=$(norm "$(conf_get IPHONE_NAME)")
+  bluetoothctl devices Paired 2>/dev/null | while read -r _dev addr name; do
+    n=$(norm "$name")
+    if [ -n "$want" ]; then [ "$n" = "$want" ] && { echo "$addr $name"; break; }
+    else case $n in *iPhone) echo "$addr $name"; break;; esac; fi
+  done
+}
+
+ssid() {
+  local s; s=$(conf_get HOTSPOT_SSID)
+  [ -n "$s" ] || s=$(conf_get IPHONE_NAME)
+  [ -n "$s" ] || { s=$(iphone_line); s=${s#* }; }
+  printf '%s' "$s"
+}
+
+profiles() {  # NAME<TAB>TYPE, nmcli's escaped colons undone
+  nmcli -t -f NAME,TYPE connection show 2>/dev/null | while IFS= read -r line; do
+    printf '%s\t%s\n' "$(printf '%s' "${line%:*}" | sed 's/\\:/:/g')" "${line##*:}"
+  done
+}
+
+wifi_profile() {  # the saved Wi-Fi profile for the hotspot's SSID
+  local want; want=$(norm "$1")
+  profiles | while IFS=$'\t' read -r name type; do
+    [ "$type" = 802-11-wireless ] || continue
+    [ "$(norm "$(nmcli -g 802-11-wireless.ssid connection show "$name" 2>/dev/null)")" = "$want" ] && { echo "$name"; break; }
+  done
+}
+
+bt_profile() {  # the PAN profile for the iPhone's address
+  local addr=${1^^}
+  profiles | while IFS=$'\t' read -r name type; do
+    [ "$type" = bluetooth ] || continue
+    b=$(nmcli -g bluetooth.bdaddr connection show "$name" 2>/dev/null)
+    [ "${b^^}" = "$addr" ] && { echo "$name"; break; }
+  done
+}
+
+active_hotspot() {  # NAME<TAB>wifi|bluetooth of an active hotspot connection (two nmcli calls: menus run this)
+  local s; s=$(norm "$(ssid)")
+  nmcli -t -f NAME,TYPE connection show --active 2>/dev/null | while IFS= read -r line; do
+    name=$(printf '%s' "${line%:*}" | sed 's/\\:/:/g'); type=${line##*:}
+    case $type in
+      bluetooth) printf '%s\tbluetooth\n' "$name"; break ;;  # a PAN client link: only a phone offers NAP
+      802-11-wireless)
+        [ -n "$s" ] && [ "$(norm "$(nmcli -g 802-11-wireless.ssid connection show "$name" 2>/dev/null)")" = "$s" ] \
+          && { printf '%s\twifi\n' "$name"; break; } ;;
+    esac
+  done
+}
+
+ssid_visible() {  # SSID seconds
+  local want end; want=$(norm "$1"); end=$((SECONDS + $2))
+  nmcli device wifi rescan >/dev/null 2>&1 || true
+  while :; do
+    nmcli -t -f SSID device wifi list --rescan no 2>/dev/null | sed 's/\\:/:/g' | while IFS= read -r s; do
+      [ "$(norm "$s")" = "$want" ] && { echo yes; break; }
+    done | grep -q yes && return 0
+    [ $SECONDS -ge $end ] && return 1
+    sleep 2
+  done
+}
+
+connect() {
+  local s w line addr name bt wait
+  s=$(ssid)
+  if [ -n "$(active_hotspot)" ]; then say "iPhone hotspot" "Already connected"; return 0; fi
+  w=$(wifi_profile "$s")
+  if [ -n "$w" ]; then
+    wait=$(conf_get HOTSPOT_WIFI_WAIT)
+    if ssid_visible "$s" "${wait:-12}"; then
+      if nmcli connection up id "$w" >/dev/null 2>&1; then say "iPhone hotspot" "Connected over Wi-Fi ($s)"; return 0; fi
+      echo "Wi-Fi join of $s failed; trying Bluetooth" >&2
+    else
+      echo "$s is not in range; trying Bluetooth" >&2
+    fi
+  else
+    echo "no saved Wi-Fi password for $s (omarchy-iphone-hotspot set-password); trying Bluetooth" >&2
+  fi
+  line=$(iphone_line)
+  if [ -z "$line" ]; then
+    say "iPhone hotspot" "No paired iPhone, and no Wi-Fi hotspot in range. Pair it first: omarchy-iphone-pair" critical
+    return 1
+  fi
+  addr=${line%% *}; name=${line#* }
+  bt=$(bt_profile "$addr")
+  if [ -z "$bt" ]; then
+    nmcli connection add type bluetooth con-name "$BT_CON" bt-type panu bluetooth.bdaddr "$addr" \
+      connection.autoconnect no connection.metered yes >/dev/null || { say "iPhone hotspot" "Could not create the Bluetooth profile" critical; return 1; }
+    bt=$BT_CON
+  fi
+  if nmcli connection up id "$bt" >/dev/null 2>&1; then
+    if [ "$(nmcli -g ipv4.never-default connection show "$bt" 2>/dev/null)" = yes ]; then
+      say "iPhone hotspot" "Connected over Bluetooth ($name), but the profile '$bt' never takes the default route: nmcli connection modify '$bt' ipv4.never-default no"
+    else
+      say "iPhone hotspot" "Connected over Bluetooth ($name)"
+    fi
+    return 0
+  fi
+  say "iPhone hotspot" "Not connected. On the iPhone: Settings > Personal Hotspot > Allow Others to Join, then try again" critical
+  return 1
+}
+
+disconnect() {
+  local a; a=$(active_hotspot)
+  [ -n "$a" ] || { echo "not connected to the iPhone hotspot"; return 0; }
+  nmcli connection down id "${a%$'\t'*}" >/dev/null && say "iPhone hotspot" "Disconnected"
+}
+
+status() {
+  local a; a=$(active_hotspot)
+  if [ "${1:-}" = --json ]; then
+    if [ -n "$a" ]; then printf '{"connected":true,"via":"%s","connection":"%s"}\n' "${a##*$'\t'}" "${a%$'\t'*}"
+    else printf '{"connected":false}\n'; fi
+  elif [ -n "$a" ]; then echo "connected over ${a##*$'\t'} (${a%$'\t'*})"
+  else echo "not connected"; fi
+  [ -n "$a" ]
+}
+
+set_password() {
+  local s psk w
+  s=$(ssid)
+  [ -n "$s" ] || { echo "hotspot name unknown: pair the iPhone first or set HOTSPOT_SSID" >&2; return 1; }
+  if [ -t 0 ] && command -v gum >/dev/null; then psk=$(gum input --password --placeholder "Password of $s")
+  elif [ -t 0 ]; then read -r -s -p "Password of $s: " psk; echo
+  else read -r psk; fi  # piped
+  [ ${#psk} -ge 8 ] || { echo "a hotspot password has at least 8 characters" >&2; return 1; }
+  w=$(wifi_profile "$s")
+  if [ -n "$w" ]; then
+    nmcli connection modify id "$w" wifi-sec.key-mgmt wpa-psk wifi-sec.psk "$psk"
+  else
+    nmcli connection add type wifi con-name "$WIFI_CON" ifname '*' ssid "$s" wifi-sec.key-mgmt wpa-psk \
+      wifi-sec.psk "$psk" connection.autoconnect no connection.metered yes >/dev/null
+  fi && say "iPhone hotspot" "Password saved for $s"
+}
+
+case ${1:-connect} in
+  connect|up) connect ;;
+  disconnect|down) disconnect ;;
+  status) status "${2:-}" ;;
+  set-password) set_password ;;
+  -h|--help|help) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+esac

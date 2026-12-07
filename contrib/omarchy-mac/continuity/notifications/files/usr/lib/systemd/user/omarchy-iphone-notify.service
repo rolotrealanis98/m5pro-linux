@@ -1,0 +1,12 @@
+[Unit]
+Description=iPhone notifications (ANCS) and now playing (AMS) on the desktop (m5pro-linux continuity)
+After=graphical-session.target bluetooth.target
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/bin/omarchy-iphone-notify
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

@@ -1,0 +1,517 @@
+#!/usr/bin/env python3
+"""omarchy-iphone-call: phone calls through the paired iPhone, with the MacBook as its hands-free (car-kit) device.
+
+PipeWire's native HFP Hands-Free role carries the call audio (CVSD, or mSBC wideband when both ends offer it) and
+exposes call control on the session bus as org.pipewire.Telephony; this tool is the desktop side of it.
+
+  omarchy-iphone-call daemon            incoming-call notification (Answer / Decline), in-call notification
+                                        (Hang up / Mute / Audio here), call audio routed to the speakers and the mic
+                                        (the user service omarchy-iphone-call.service runs this)
+  omarchy-iphone-call status [--json|--waybar]
+  omarchy-iphone-call answer | decline | hangup | mute | audio-here
+  omarchy-iphone-call dial [NUMBER]     without NUMBER asks for one (fuzzel)
+  omarchy-iphone-call dtmf DIGITS       touch tones during a call
+
+State for bar widgets: $XDG_RUNTIME_DIR/omarchy-iphone/call.json
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import logging
+
+log = logging.getLogger("omarchy-iphone-call")
+SERVICE = "org.pipewire.Telephony"
+ROOT = "/org/pipewire/Telephony"
+AG_IFACE = "org.pipewire.Telephony.AudioGateway1"
+AGT_IFACE = "org.pipewire.Telephony.AudioGatewayTransport1"
+CALL_IFACE = "org.pipewire.Telephony.Call1"
+LIVE_STATES = ("active", "held", "dialing", "alerting", "incoming", "waiting")
+RX_NAME, TX_NAME = "omarchy-iphone-call-rx", "omarchy-iphone-call-tx"
+
+
+def state_path():
+    return os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/run/user/%d" % os.getuid()), "omarchy-iphone",
+                        "call.json")
+
+
+def clean_number(s):
+    """What HFP ATD accepts: digits, + * # A-D and commas (pauses), 1..80 characters."""
+    s = re.sub(r"[\s().\-/]", "", s or "")
+    if not re.fullmatch(r"[0-9A-Da-d#*+,]{1,80}", s):
+        return None
+    return s.upper()
+
+
+def caller(props):
+    name = props.get("Name") or ""
+    num = props.get("LineIdentification") or ""
+    if name and num and name != num:
+        return "%s (%s)" % (name, num)
+    return name or num or "Unknown"
+
+
+def pick_call(calls, states):
+    """The call (path, props) in the first matching state, by the order of `states`."""
+    for st in states:
+        for path, props in sorted(calls.items()):
+            if props.get("State") == st:
+                return path, props
+    return None, None
+
+
+def view(calls, since, muted=False, audio_here=True):
+    """Desktop notification for the current calls: (key, summary, body, actions, urgency) or None.
+
+    key changes when the notification must be replaced with a new toast (another state)."""
+    path, c = pick_call(calls, ("incoming", "waiting"))
+    if path:
+        others = [p for p, x in calls.items() if p != path and x.get("State") in ("active", "held")]
+        if others:
+            return (("waiting", path), "Call waiting: %s" % caller(c), "Answering holds the current call",
+                    ["answer", "Answer", "decline", "Decline"], 2)
+        return (("incoming", path), "Incoming call: %s" % caller(c), "iPhone",
+                ["answer", "Answer", "decline", "Decline"], 2)
+    path, c = pick_call(calls, ("dialing", "alerting"))
+    if path:
+        return (("dialing", path), "Calling %s" % caller(c), "iPhone", ["hangup", "Hang up"], 1)
+    path, c = pick_call(calls, ("active", "held"))
+    if path:
+        body = "since %s" % time.strftime("%H:%M", time.localtime(since.get(path, time.time())))
+        if c.get("State") == "held":
+            body = "on hold, " + body
+        if muted:
+            body += " - microphone muted"
+        actions = ["hangup", "Hang up", "mute", "Unmute" if muted else "Mute"]
+        if not audio_here:
+            actions += ["audio-here", "Audio on this Mac"]
+        return (("active", path, muted, audio_here), "On a call: %s" % caller(c), body, actions, 1)
+    return None
+
+
+def status_json(calls, since):
+    path, c = pick_call(calls, ("incoming", "waiting", "dialing", "alerting", "active", "held"))
+    if not path:
+        return {"state": "idle"}
+    return {"state": c.get("State"), "name": c.get("Name") or "", "number": c.get("LineIdentification") or "",
+            "since": since.get(path), "calls": len(calls)}
+
+
+def waybar(st):
+    if st.get("state") in (None, "idle"):
+        return {"text": "", "tooltip": "", "class": "idle"}
+    who = st.get("name") or st.get("number") or "Unknown"
+    text = {"incoming": "Incoming", "waiting": "Waiting", "dialing": "Calling", "alerting": "Ringing",
+            "active": "", "held": "Held"}.get(st["state"], "")
+    if st["state"] == "active" and st.get("since"):
+        secs = int(time.time() - st["since"])
+        text = "%d:%02d" % (secs // 60, secs % 60)
+    return {"text": text, "tooltip": "%s: %s" % (st["state"], who), "class": st["state"]}
+
+
+# ------------------------------------------------------------------------------------------------ audio routing
+class Audio:
+    """Moves the call audio between the iPhone's HFP nodes and this Mac's default speaker and microphone.
+
+    PipeWire creates a Bluetooth source (the caller's voice) and sink (our voice) for the HFP link; nothing links
+    them by default, so two pw-loopback processes do: phone source -> default output, default input -> phone sink.
+    """
+
+    def __init__(self, run=subprocess.run, popen=subprocess.Popen):
+        self.run, self.popen = run, popen
+        self.procs = []
+        self.saved_profile = None
+        self.card = None
+
+    def _json(self, argv):
+        try:
+            r = self.run(argv, capture_output=True, text=True, timeout=10)
+            return json.loads(r.stdout or "null")
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            log.warning("%s: %s", argv[0], e)
+            return None
+
+    def hfp_nodes(self, address):
+        """(source node.name, sink node.name) of the iPhone's hands-free link, or Nones."""
+        src = snk = None
+        for o in self._json(["pw-dump"]) or []:
+            if o.get("type") != "PipeWire:Interface:Node":
+                continue
+            p = (o.get("info") or {}).get("props") or {}
+            if p.get("device.api") != "bluez5":
+                continue
+            if address and (p.get("api.bluez5.address") or "").upper() != address.upper():
+                continue
+            prof = p.get("api.bluez5.profile") or ""
+            if "a2dp" in prof or "bap" in prof:
+                continue
+            if p.get("media.class") == "Audio/Source":
+                src = p.get("node.name")
+            elif p.get("media.class") == "Audio/Sink":
+                snk = p.get("node.name")
+        return src, snk
+
+    def ensure_hfp_profile(self, address):
+        """Switch the iPhone's card to its hands-free profile if A2DP holds it. Remembers the old profile."""
+        cards = self._json(["pactl", "-f", "json", "list", "cards"]) or []
+        for c in cards:
+            props = c.get("properties") or {}
+            if props.get("device.api") != "bluez5":
+                continue
+            if address and (props.get("api.bluez5.address") or "").upper() != address.upper():
+                continue
+            active = c.get("active_profile") or ""
+            profiles = c.get("profiles") or {}
+            want = [n for n, pr in profiles.items()
+                    if ("gateway" in n or "headset" in n or "hfp" in n) and (pr or {}).get("available", True)]
+            if not want or active in want:
+                return
+            self.card, self.saved_profile = c.get("name"), active
+            self.run(["pactl", "set-card-profile", self.card, sorted(want)[0]], timeout=10)
+            log.info("card %s: %s -> %s", self.card, active, sorted(want)[0])
+            return
+
+    def start(self, address):
+        if self.procs:
+            return True
+        self.ensure_hfp_profile(address)
+        src, snk = self.hfp_nodes(address)
+        if not (src and snk):
+            return False
+        common = ["pw-loopback", "--latency=40"]
+        self.procs.append(self.popen(common + [
+            "--capture-props=node.name=%s target.object=%s node.dont-reconnect=true stream.capture.sink=false"
+            % (RX_NAME, src),
+            "--playback-props=node.name=%s-out media.role=Communication node.description=iPhone_call" % RX_NAME]))
+        self.procs.append(self.popen(common + [
+            "--capture-props=node.name=%s media.role=Communication node.description=iPhone_call_mic" % TX_NAME,
+            "--playback-props=node.name=%s-out target.object=%s node.dont-reconnect=true" % (TX_NAME, snk)]))
+        log.info("call audio: %s -> speakers, microphone -> %s", src, snk)
+        return True
+
+    def stop(self):
+        for p in self.procs:
+            try:
+                p.terminate()
+                p.wait(timeout=3)
+            except Exception:  # noqa: BLE001 - best effort
+                pass
+        self.procs = []
+        if self.card and self.saved_profile:
+            self.run(["pactl", "set-card-profile", self.card, self.saved_profile], timeout=10)
+            log.info("card %s back to %s", self.card, self.saved_profile)
+        self.card = self.saved_profile = None
+
+    def set_mute(self, on):
+        """Mute only the call's microphone path (the tx loopback), not the Mac's microphone."""
+        for o in self._json(["pw-dump"]) or []:
+            p = ((o.get("info") or {}).get("props") or {})
+            if o.get("type") == "PipeWire:Interface:Node" and p.get("node.name") == TX_NAME:
+                self.run(["wpctl", "set-mute", str(o["id"]), "1" if on else "0"], timeout=5)
+                return True
+        return False
+
+
+# ------------------------------------------------------------------------------------------------ D-Bus
+def connect():
+    import gi
+    gi.require_version("Gio", "2.0")
+    from gi.repository import Gio, GLib
+    return Gio, GLib, Gio.bus_get_sync(Gio.BusType.SESSION, None)
+
+
+class Telephony:
+    """Snapshot of PipeWire's telephony objects: gateways and their calls."""
+
+    def __init__(self, Gio, GLib, bus):
+        self.Gio, self.GLib, self.bus = Gio, GLib, bus
+
+    def _objects(self, path):
+        try:
+            r = self.bus.call_sync(SERVICE, path, "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", None,
+                                   None, self.Gio.DBusCallFlags.NONE, 3000, None)
+            return r.unpack()[0]
+        except self.GLib.Error:
+            return {}
+
+    def snapshot(self):
+        gateways, calls = {}, {}
+        for path, ifaces in self._objects(ROOT).items():
+            if AG_IFACE in ifaces:
+                gateways[path] = dict(ifaces[AG_IFACE])
+                gateways[path].update(ifaces.get(AGT_IFACE, {}))
+                for cpath, cif in self._objects(path).items():
+                    if CALL_IFACE in cif:
+                        calls[cpath] = dict(cif[CALL_IFACE])
+            elif CALL_IFACE in ifaces:  # flat layout (older PipeWire)
+                calls[path] = dict(ifaces[CALL_IFACE])
+        return gateways, calls
+
+    def call(self, path, iface, method, args=None):
+        self.bus.call_sync(SERVICE, path, iface, method, args, None, self.Gio.DBusCallFlags.NONE, 10000, None)
+
+    def set_prop(self, path, iface, prop, variant):
+        self.call(path, "org.freedesktop.DBus.Properties", "Set", self.GLib.Variant("(ssv)", (iface, prop, variant)))
+
+
+def notify(Gio, GLib, bus, replaces, summary, body, actions, urgency, resident=True):
+    hints = {"urgency": GLib.Variant("y", urgency), "desktop-entry": GLib.Variant("s", "omarchy-iphone"),
+             "category": GLib.Variant("s", "call")}
+    if resident:
+        hints["resident"] = GLib.Variant("b", True)
+    try:
+        r = bus.call_sync("org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+                          "org.freedesktop.Notifications", "Notify",
+                          GLib.Variant("(susssasa{sv}i)", ("Phone (iPhone)", replaces, "call-start", summary,
+                                                           body, actions, hints, 0)),
+                          GLib.VariantType("(u)"), Gio.DBusCallFlags.NONE, 5000, None)
+        return r.unpack()[0]
+    except GLib.Error as e:
+        log.warning("Notify: %s", e.message)
+        return 0
+
+
+def close_notification(Gio, GLib, bus, nid):
+    try:
+        bus.call_sync("org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+                      "org.freedesktop.Notifications", "CloseNotification", GLib.Variant("(u)", (nid,)), None,
+                      Gio.DBusCallFlags.NONE, 5000, None)
+    except GLib.Error:
+        pass
+
+
+def daemon(audio=None):
+    Gio, GLib, bus = connect()
+    tel = Telephony(Gio, GLib, bus)
+    audio = audio or Audio()
+    st = {"nid": 0, "key": None, "since": {}, "muted": False, "calls": {}, "gateways": {}, "audio_on": False}
+    os.makedirs(os.path.dirname(state_path()), exist_ok=True)
+
+    def write_state():
+        data = status_json(st["calls"], st["since"])
+        tmp = state_path() + ".new"
+        with open(tmp, "w") as f:
+            json.dump(data, f)
+        os.replace(tmp, state_path())
+
+    def refresh():
+        gateways, calls = tel.snapshot()
+        st["gateways"] = gateways
+        live = {p: c for p, c in calls.items() if c.get("State") in LIVE_STATES}
+        for p, c in live.items():
+            if c.get("State") in ("active", "held") and p not in st["since"]:
+                st["since"][p] = time.time()
+        for p in list(st["since"]):
+            if p not in live:
+                del st["since"][p]
+        st["calls"] = live
+        # audio: while a call is up, the HFP nodes are linked to the speakers and the mic
+        up = any(c.get("State") in ("active", "held", "dialing", "alerting") for c in live.values())
+        address = next((g.get("Address") for g in gateways.values() if g.get("Address")), "")
+        if up and not st["audio_on"]:
+            st["audio_on"] = audio.start(address)
+        elif not up and (st["audio_on"] or audio.procs):
+            audio.stop()
+            st["audio_on"], st["muted"] = False, False
+        v = view(live, st["since"], st["muted"], audio_here=st["audio_on"])
+        if v is None:
+            if st["nid"]:
+                close_notification(Gio, GLib, bus, st["nid"])
+            st["nid"], st["key"] = 0, None
+        elif v[0] != st["key"]:
+            key, summary, body, actions, urgency = v
+            # a new state is a new toast; an update of the same state replaces in place
+            replaces = st["nid"] if st["key"] and st["key"][:2] == key[:2] else 0
+            if st["nid"] and not replaces:
+                close_notification(Gio, GLib, bus, st["nid"])
+            st["nid"] = notify(Gio, GLib, bus, replaces, summary, body, actions, urgency)
+            st["key"] = key
+        write_state()
+
+    def on_action(c, sender, path, iface, sig, args):
+        nid, key = args.unpack()
+        if nid != st["nid"]:
+            return
+        try:
+            do_action(tel, key, st, audio)
+        except GLib.Error as e:
+            log.warning("%s: %s", key, e.message)
+        GLib.idle_add(lambda: (refresh(), False)[1])
+
+    def on_closed(c, sender, path, iface, sig, args):
+        nid, reason = args.unpack()
+        if nid == st["nid"]:
+            st["nid"], st["key"] = 0, None  # dismissed: shown again on the next state change
+
+    def changed(*_a):
+        GLib.idle_add(lambda: (refresh(), False)[1])
+
+    for member in ("InterfacesAdded", "InterfacesRemoved"):
+        bus.signal_subscribe(SERVICE, "org.freedesktop.DBus.ObjectManager", member, None, None,
+                             Gio.DBusSignalFlags.NONE, changed)
+    bus.signal_subscribe(SERVICE, "org.freedesktop.DBus.Properties", "PropertiesChanged", None, None,
+                         Gio.DBusSignalFlags.NONE, changed)
+    bus.signal_subscribe("org.freedesktop.Notifications", "org.freedesktop.Notifications", "ActionInvoked",
+                         "/org/freedesktop/Notifications", None, Gio.DBusSignalFlags.NONE, on_action)
+    bus.signal_subscribe("org.freedesktop.Notifications", "org.freedesktop.Notifications", "NotificationClosed",
+                         "/org/freedesktop/Notifications", None, Gio.DBusSignalFlags.NONE, on_closed)
+    # PipeWire (re)starting: the name appears
+    bus.signal_subscribe("org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged",
+                         "/org/freedesktop/DBus", SERVICE, Gio.DBusSignalFlags.NONE, changed)
+    # control requests from the CLI while the daemon owns the audio
+    ctl_xml = """<node><interface name="org.omarchy.IphoneCall1">
+      <method name="Do"><arg direction="in" type="s"/></method></interface></node>"""
+
+    def ctl(conn, sender, path, iface, method, params, inv):
+        try:
+            do_action(tel, params.unpack()[0], st, audio)
+            inv.return_value(None)
+        except Exception as e:  # noqa: BLE001
+            inv.return_dbus_error("org.omarchy.IphoneCall1.Error", str(e))
+        GLib.idle_add(lambda: (refresh(), False)[1])
+
+    bus.register_object("/org/omarchy/IphoneCall", Gio.DBusNodeInfo.new_for_xml(ctl_xml).interfaces[0], ctl,
+                        None, None)
+    Gio.bus_own_name_on_connection(bus, "org.omarchy.IphoneCall", Gio.BusNameOwnerFlags.NONE, None, None)
+    refresh()
+    GLib.timeout_add_seconds(30, lambda: (refresh(), True)[1])
+
+    def audio_retry():  # the HFP nodes appear a moment after the call does
+        if st["calls"] and not st["audio_on"] and any(
+                c.get("State") in ("active", "held", "dialing", "alerting") for c in st["calls"].values()):
+            refresh()
+        return True
+    GLib.timeout_add_seconds(2, audio_retry)
+    loop = GLib.MainLoop()
+    quit_on_signals(GLib, loop)
+    loop.run()
+    audio.stop()
+    return 0
+
+
+def quit_on_signals(GLib, loop):
+    """SIGTERM/SIGINT end the main loop (GLibUnix on new PyGObject, GLib.unix_signal_add before it)."""
+    try:
+        import gi
+        gi.require_version("GLibUnix", "2.0")
+        from gi.repository import GLibUnix
+        add = GLibUnix.signal_add
+    except (ImportError, ValueError, AttributeError):
+        add = GLib.unix_signal_add
+    for sig in (15, 2):
+        add(GLib.PRIORITY_DEFAULT, sig, lambda: (loop.quit(), False)[1])
+
+
+def do_action(tel, key, st, audio):
+    """Answer / decline / hang up / mute / audio-here on the current calls."""
+    GLib = tel.GLib
+    gateways, calls = tel.snapshot()
+    live = {p: c for p, c in calls.items() if c.get("State") in LIVE_STATES}
+    if key == "answer":
+        path, _ = pick_call(live, ("incoming", "waiting"))
+        if not path:
+            raise RuntimeError("no incoming call")
+        if live[path].get("State") == "waiting":
+            tel.call(path.rsplit("/", 1)[0], AG_IFACE, "HoldAndAnswer")
+        else:
+            tel.call(path, CALL_IFACE, "Answer")
+    elif key in ("decline", "hangup"):
+        states = ("incoming", "waiting") if key == "decline" else ("active", "dialing", "alerting", "held",
+                                                                   "incoming", "waiting")
+        path, _ = pick_call(live, states)
+        if not path:
+            raise RuntimeError("no call")
+        tel.call(path, CALL_IFACE, "Hangup")
+    elif key == "mute":
+        st["muted"] = not st["muted"]
+        audio.set_mute(st["muted"])
+    elif key == "audio-here":
+        for g in gateways:
+            try:
+                tel.set_prop(g, AGT_IFACE, "RejectSCO", GLib.Variant("b", False))
+            except GLib.Error:
+                pass
+            tel.call(g, AGT_IFACE, "Activate")
+    elif key.startswith("dial:"):
+        number = clean_number(key[5:])
+        if not number:
+            raise RuntimeError("not a phone number: %r" % key[5:])
+        if not gateways:
+            raise RuntimeError("the iPhone's hands-free link is not connected")
+        tel.call(sorted(gateways)[0], AG_IFACE, "Dial", GLib.Variant("(s)", (number,)))
+    elif key.startswith("dtmf:"):
+        tones = clean_number(key[5:])
+        if not tones or not gateways:
+            raise RuntimeError("nothing to send")
+        tel.call(sorted(gateways)[0], AG_IFACE, "SendTones", GLib.Variant("(s)", (tones,)))
+    else:
+        raise RuntimeError("unknown action %r" % key)
+
+
+def ask_number():
+    if not shutil.which("fuzzel"):
+        return None
+    r = subprocess.run(["fuzzel", "--dmenu", "--prompt-only=Call: ", "--lines=0"], capture_output=True, text=True)
+    return r.stdout.strip() or None
+
+
+def cli(argv):
+    cmd = argv[0] if argv else "status"
+    if cmd in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0
+    if cmd == "daemon":
+        return daemon()
+    if cmd == "status":
+        try:
+            with open(state_path()) as f:
+                st = json.load(f)
+        except (OSError, ValueError):
+            Gio, GLib, bus = connect()
+            _g, calls = Telephony(Gio, GLib, bus).snapshot()
+            st = status_json({p: c for p, c in calls.items() if c.get("State") in LIVE_STATES}, {})
+        if "--waybar" in argv:
+            print(json.dumps(waybar(st)))
+        elif "--json" in argv:
+            print(json.dumps(st))
+        else:
+            print(st["state"] if st["state"] == "idle" else "%s: %s" % (st["state"], st.get("name") or
+                                                                       st.get("number") or "Unknown"))
+        return 0
+    if cmd == "dial":
+        number = clean_number(" ".join(argv[1:]) if len(argv) > 1 else (ask_number() or ""))
+        if not number:
+            print("not a phone number", file=sys.stderr)
+            return 2
+        key = "dial:" + number
+    elif cmd == "dtmf" and len(argv) > 1:
+        key = "dtmf:" + argv[1]
+    elif cmd in ("answer", "decline", "hangup", "mute", "audio-here"):
+        key = cmd
+    else:
+        print(__doc__, file=sys.stderr)
+        return 2
+    Gio, GLib, bus = connect()
+    try:  # the daemon, when running, keeps the mute state and the audio links
+        bus.call_sync("org.omarchy.IphoneCall", "/org/omarchy/IphoneCall", "org.omarchy.IphoneCall1", "Do",
+                      GLib.Variant("(s)", (key,)), None, Gio.DBusCallFlags.NO_AUTO_START, 15000, None)
+        return 0
+    except GLib.Error as e:
+        if "ServiceUnknown" not in (e.message or "") and "NameHasNoOwner" not in (e.message or ""):
+            print(e.message.split(":", 2)[-1].strip(), file=sys.stderr)
+            return 1
+    try:
+        do_action(Telephony(Gio, GLib, bus), key, {"muted": False}, Audio())
+    except (RuntimeError, GLib.Error) as e:
+        print(getattr(e, "message", None) or str(e), file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.DEBUG if os.environ.get("DEBUG") else logging.INFO,
+                        format="%(levelname)s %(message)s")
+    sys.exit(cli(sys.argv[1:]))

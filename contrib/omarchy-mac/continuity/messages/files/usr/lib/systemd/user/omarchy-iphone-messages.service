@@ -1,0 +1,12 @@
+[Unit]
+Description=iPhone messages on the desktop over Bluetooth MAP (m5pro-linux continuity)
+After=graphical-session.target bluetooth.target
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/bin/omarchy-iphone-messages daemon
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=graphical-session.target
