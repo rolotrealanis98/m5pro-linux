@@ -210,6 +210,38 @@ class ArchiveTests(unittest.TestCase):
         d.feed(body)
         self.assertGreaterEqual(d.records, 4)
 
+    def test_deflate_skips_what_does_not_shrink(self):
+        """Random data (a photo, a video) is wrapped at level 0 instead of being run through level 6; text is
+        compressed; either way a record is a zlib stream that inflates to its data."""
+        rnd, text = os.urandom(65536), b"the quick brown fox jumps over the lazy dog\n" * 1500
+        stored = archive.deflate(rnd)
+        self.assertEqual(zlib.decompress(stored), rnd)
+        self.assertLess(len(stored), len(rnd) + 64)
+        packed = archive.deflate(text)
+        self.assertEqual(zlib.decompress(packed), text)
+        self.assertLess(len(packed), len(text) // 10)
+        with mock.patch.object(archive.zlib, "compress", wraps=zlib.compress) as comp:
+            archive.deflate(rnd)
+            self.assertEqual([c.args[1] for c in comp.call_args_list], [1, 0])      # the sample, then the wrap
+            comp.reset_mock()
+            archive.deflate(text)
+            self.assertEqual([c.args[1] for c in comp.call_args_list], [1, 6])
+            comp.reset_mock()
+            archive.deflate(rnd[:1000])                                               # small: no sample
+            self.assertEqual([c.args[1] for c in comp.call_args_list], [6])
+        # a record that is half text and half random: its middle decides, and the result is right either way
+        for mixed in (text[:30000] + rnd[:35536], rnd[:35536] + text[:30000]):
+            self.assertEqual(zlib.decompress(archive.deflate(mixed)), mixed)
+
+    def test_encoder_records_decode_like_macos_records(self):
+        """Random and text pieces as the encoder frames them, through the receiver's own decoder."""
+        pieces = [os.urandom(65536), b"abc " * 16384, os.urandom(70), b"", os.urandom(65536)]
+        enc = archive.DvzipEncoder()
+        body = b"".join(enc.frame(p) for p in pieces) + enc.close()
+        d = archive.DvzipDecoder()
+        self.assertEqual(d.feed(body) + d.close(), b"".join(pieces))
+        self.assertEqual(d.records, 4)
+
     def test_roundtrip_gzip_cpio(self):
         body = self._roundtrip("cpio")
         self.assertEqual(body[:2], b"\x1f\x8b")
