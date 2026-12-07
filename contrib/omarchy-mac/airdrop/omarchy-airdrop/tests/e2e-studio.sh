@@ -14,10 +14,12 @@
 #   tests/e2e-studio.sh recv-cancel N         Studio -> MacBook, then Cancel on the Studio (its picker's "Waiting…"
 #                                             button) while the MacBook prompt is pending: the prompt must go away,
 #                                             pending_asks empty, transfer cancelled, a late accept refused, no file
-#   tests/e2e-studio.sh recv-stop N off|suspend [BYTES]   Studio -> MacBook of BYTES (default 30 MB, random: stored
+#   tests/e2e-studio.sh recv-stop N off|suspend [BYTES]   Studio -> MacBook of BYTES (default 300 MB, random: stored
 #                                             dvzip records), accepted; once a fifth has arrived the receive window is
 #                                             ended: `off` (as at the end of the window: the upload must finish, AWDL up
-#                                             until then) or `suspend` (the sleep hook: the upload must be cut at once)
+#                                             until then) or `suspend` (the sleep hook: the upload must be cut at once).
+#                                             300 MB: with the kernel's 149/80 MHz AWDL sequence (airdrop-19) 30 MB is
+#                                             over in ~1 s, before the window can end mid-upload
 #   tests/e2e-studio.sh send N [BYTES]        MacBook -> Studio: `omarchy-airdrop send`; the Studio's prompt for that
 #                                             exact file from "m5pro Linux" is accepted with an accessibility press
 #
@@ -117,7 +119,7 @@ EOS
     { echo "c$N: PASS"; exit 0; }
   echo "c$N: FAIL"; exit 1 ;;
 recv-stop)
-  HOW=${3:-off}; BYTES=${4:-30000000}; F=studio-to-mbp-w$N.bin
+  HOW=${3:-off}; BYTES=${4:-300000000}; F=studio-to-mbp-w$N.bin
   head -c "$BYTES" /dev/urandom > ~/Downloads/$F; want=$(shasum -a 256 ~/Downloads/$F | cut -d' ' -f1)
   got=""
   for try in 1 2 3; do       # the Studio's first connection sometimes never arrives (AWDL unicast, see airdrop-16)
