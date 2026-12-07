@@ -25,6 +25,8 @@ log = logging.getLogger("airdrop")
 
 UPLOAD_GRACE = 60      # seconds an accepted upload in flight may go on after the receive window ends
 AIRPLAY_RESTARTS = 3   # UxPlay exits on its own more than this within a minute: AirPlay off with an error
+AIRPLAY_LINGER = 1.0   # s AWDL stays up after UxPlay stops while a sender was connected, so its FIN/RST reach the
+                       # sender (else a Mac only notices after ~30 s of keepalives, airplay-22)
 
 PACK = ("import sys; sys.path.insert(0, %r); from omarchy_airdrop.archive import _main; sys.exit(_main(sys.argv[1:]))"
         % config.LIB_DIR)
@@ -560,8 +562,11 @@ class Daemon:
                 self.ap_responder.stop()
                 self.ap_responder = None
             ux, self.uxplay = self.uxplay, None
+            had_peers = bool(self.state["airplay"].get("peers"))
             if ux:
                 ux.stop()
+                if had_peers and "airplay" in self.holders:
+                    time.sleep(AIRPLAY_LINGER)
             if "airplay" in self.holders and self.state["airplay"].get("sink"):
                 self._awdl_airplay(False)               # AWDL may stay up for AirDrop: plain flags again
             self.awdl_release("airplay")

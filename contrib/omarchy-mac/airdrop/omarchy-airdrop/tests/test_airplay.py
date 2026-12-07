@@ -334,6 +334,19 @@ class DaemonAirPlayTests(unittest.TestCase):
         self.assertEqual(self.awdl.stops, 1)
         self.assertNotIn("airplay", self.d.holders)
 
+    def test_off_lets_a_connected_sender_hear_the_close(self):
+        """With a sender connected, AWDL stays up a moment after UxPlay stops (its FIN/RST go out over awdl0)."""
+        self.d.airplay_on()
+        order = []
+        ux = FakeUx.instances[0]
+        stop, release = ux.stop, self.d.awdl_release
+        with mock.patch.object(ux, "stop", lambda *a, **k: (order.append("ux"), stop(*a, **k))), \
+             mock.patch.object(self.d, "awdl_release", lambda who: (order.append("awdl"), release(who))), \
+             mock.patch.object(daemon.time, "sleep", lambda s: order.append(("sleep", s))):
+            self.d.airplay_set(peers=[{"addr": "fe80::1", "iface": "awdl0", "via": "awdl"}], status="streaming")
+            self.d.airplay_off()
+        self.assertEqual(order, ["ux", ("sleep", daemon.AIRPLAY_LINGER), "awdl"])
+
     def test_awdl_sink_flags_on_and_off(self):
         self.d.airplay_on()
         self.assertEqual(self.awdl.sink_calls, [(True, True)])

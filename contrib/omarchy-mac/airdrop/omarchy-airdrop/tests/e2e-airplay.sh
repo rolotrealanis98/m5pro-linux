@@ -31,6 +31,7 @@ OUT=${OUT:-/Volumes/m5pro/bench/airdrop/integration/e2e-$(date +%Y%m%d)}
 LINUX_NAME=${LINUX_NAME:-m5pro Linux}
 MBPRESS=${MBPRESS:-/Volumes/m5pro/bench/airdrop/airplay21-20261207/tools/mbpress}   # press a MenuBarAgent extra
 HOLDER=${HOLDER:-e2e-airplay.sh}                  # MBP-LOCK holder: never taken over from another holder
+PIN=${PIN:-}                                      # start: airplay_pin for the run (off | random | 4 digits; empty: the config's)
 DEL="/^# >>> e2e-airplay/,/^# <<< e2e-airplay/d"   # the test settings block in /etc/omarchy-airdrop.conf
 OP=${1:-}
 mkdir -p "$OUT"
@@ -49,7 +50,8 @@ start)
   st=$(mbp 'jq -c "{mode,busy}" /run/omarchy-airdrop/state.json')
   case $st in *'"mode":"off"'*'"busy":null'*) ;; *) log "MacBook busy ($st): not restarting the daemon"; exit 1;; esac
   lan=yes; [ "$MODE" = awdl ] && lan=no
-  mbp "sed -i '$DEL' /etc/omarchy-airdrop.conf; printf '# >>> e2e-airplay (test settings, removed by e2e-airplay.sh stop)\nairplay_lan=$lan\nairplay_args=-FPSdata\nlog_level=debug\n# <<< e2e-airplay\n' >> /etc/omarchy-airdrop.conf; systemctl restart omarchy-airdropd; sleep 2; omarchy-airdrop airplay on --minutes 20" | tee -a "$OUT/airplay-e2e.log"
+  pinline=; [ -n "$PIN" ] && pinline="airplay_pin=$PIN\\n"
+  mbp "sed -i '$DEL' /etc/omarchy-airdrop.conf; printf '# >>> e2e-airplay (test settings, removed by e2e-airplay.sh stop)\nairplay_lan=$lan\n${pinline}airplay_args=-FPSdata\nlog_level=debug\n# <<< e2e-airplay\n' >> /etc/omarchy-airdrop.conf; systemctl restart omarchy-airdropd; sleep 2; omarchy-airdrop airplay on --minutes 20" | tee -a "$OUT/airplay-e2e.log"
   mbp 'ip -6 -br addr show dev awdl0; omarchy-airdrop airplay status --json | jq -c "{status,awdl,sink,dps_flags}"' \
     | tee -a "$OUT/airplay-e2e.log"
   ts=$(date +%H%M%S)

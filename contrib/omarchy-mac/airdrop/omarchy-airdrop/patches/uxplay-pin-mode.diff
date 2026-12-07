@@ -1,0 +1,150 @@
+uxplay-pin-mode.diff: omarchy-airdrop's fixes on FDH2/UxPlay master (1.74, r1568.dcbeb07), applied by install-uxplay.sh
+(airplay-22, 2026-12-07; peer-to-peer Screen Mirroring from macOS 27.3 over AWDL). GPLv3 like UxPlay.
+
+1. raop_handlers.h, pairing.[ch]: with -pin, passwd() returns len = -2 (commit 5968c77), and SETUP's digest check then
+   ran with password NULL: a 401 challenge, and with the client's Authorization header pairing_digest_verify(NULL)
+   -> strlen(NULL) -> SIGSEGV right after a successful pin pairing (FDH2/UxPlay issue 646; reproduced with a macOS
+   27.3 sender). Now a connection that passed pair-verify is authenticated (its pin pairing or the register);
+   others get the per-session random password (as len = -1). pairing_digest_verify() refuses NULL arguments.
+2. raop_handlers.h: with -pin, a plain /pair-setup (no pin) put the session in STATUS_SETUP, so the following
+   pair-verify skipped the register check: any client could skip the pin. Now pair-verify checks the register unless
+   this connection completed pair-setup-pin.
+3. dns_sd/dns_sd.c: when DNSServiceRegister fails (on purpose: -ble without avahi, another responder announces the
+   records), keep the TXT records, so GET /info?txtAirPlay&txtRAOP still returns them.
+
+diff --git a/lib/dns_sd/dns_sd.c b/lib/dns_sd/dns_sd.c
+index 6b398a6..68f86d1 100644
+--- a/lib/dns_sd/dns_sd.c
++++ b/lib/dns_sd/dns_sd.c
+@@ -130,6 +130,8 @@ typedef struct dnssd_private_s {
+     DNSServiceRef raop_service;
+     DNSServiceRef airplay_service;
+ 
++    int raop_txt_kept;
++    int airplay_txt_kept;
+ } dnssd_private_t;
+ 
+ /* --- Dummy Callback to prevent Avahi/DBus from leaking OutgoingBytes --- */
+@@ -275,7 +277,10 @@ dnssd_register_raop(dnssd_t *dnssd_public, unsigned short port)
+         dnssd->DNSServiceRefDeallocate(dnssd->raop_service);
+         dnssd->raop_service = NULL;
+         dnssd->TXTRecordDeallocate(&dnssd->raop_record);
++    } else if (dnssd->raop_txt_kept) {
++        dnssd->TXTRecordDeallocate(&dnssd->raop_record);
+     }
++    dnssd->raop_txt_kept = 0;
+     
+ #if defined(__APPLE__) && defined(UXPLAY_HAVE_APPLE_P2P)
+     /* p2p support (macOS only) 
+@@ -351,7 +356,9 @@ dnssd_register_raop(dnssd_t *dnssd_public, unsigned short port)
+                                                           NULL);
+ 
+     if (retval != kDNSServiceErr_NoError) {
+-        dnssd->TXTRecordDeallocate(&dnssd->raop_record);
++        /* keep the TXT record: GET /info?txtRAOP still serves it (registration may fail on
++           purpose, e.g. -ble without avahi, when another responder announces it) */
++        dnssd->raop_txt_kept = 1;
+         dnssd->raop_service = NULL;
+     }
+     
+@@ -374,7 +381,10 @@ dnssd_register_airplay(dnssd_t *dnssd_public, unsigned short port)
+         dnssd->DNSServiceRefDeallocate(dnssd->airplay_service);
+         dnssd->airplay_service = NULL;
+         dnssd->TXTRecordDeallocate(&dnssd->airplay_record);
++    } else if (dnssd->airplay_txt_kept) {
++        dnssd->TXTRecordDeallocate(&dnssd->airplay_record);
+     }
++    dnssd->airplay_txt_kept = 0;
+     
+ #if defined(__APPLE__) && defined(UXPLAY_HAVE_APPLE_P2P)
+     /* p2p support (macOS only) 
+@@ -430,7 +440,9 @@ dnssd_register_airplay(dnssd_t *dnssd_public, unsigned short port)
+                                                            NULL);
+ 
+     if (retval != kDNSServiceErr_NoError) {
+-        dnssd->TXTRecordDeallocate(&dnssd->airplay_record);
++        /* keep the TXT record: GET /info?txtAirPlay still serves it (registration may fail on
++           purpose, e.g. -ble without avahi, when another responder announces it) */
++        dnssd->airplay_txt_kept = 1;
+         dnssd->airplay_service = NULL;
+     }
+ 
+diff --git a/lib/pairing.c b/lib/pairing.c
+index 151168b..dc74de1 100644
+--- a/lib/pairing.c
++++ b/lib/pairing.c
+@@ -145,6 +145,20 @@ pairing_session_set_setup_status(pairing_session_t *session)
+     session->status = STATUS_SETUP;
+ }
+ 
++/* true once pair-verify has checked the client's signature on this connection */
++bool
++pairing_session_is_verified(pairing_session_t *session)
++{
++    return session && session->status == STATUS_FINISHED;
++}
++
++/* true once this connection completed pin pair-setup (pair-setup-pin step 3) */
++bool
++pairing_session_is_pin_paired(pairing_session_t *session)
++{
++    return session && session->pair_setup;
++}
++
+ int
+ pairing_session_check_handshake_status(pairing_session_t *session)
+ {
+@@ -245,6 +259,9 @@ char *get_token(char **cursor, char *token_name, char start_char, char end_char)
+ bool
+ pairing_digest_verify(const char *method, const char * authorization, const char *password) {
+   /* RFC 2617 HTTP md5 Digest password authentication */
++    if (!method || !authorization || !password) {
++        return false;
++    }
+     size_t authlen = strlen(authorization);
+     char *sentence = (char *) malloc(authlen + 1);
+     if (!sentence) {
+diff --git a/lib/pairing.h b/lib/pairing.h
+index 3d83ea2..a354ba1 100644
+--- a/lib/pairing.h
++++ b/lib/pairing.h
+@@ -42,6 +42,8 @@ void pairing_get_public_key(pairing_t *pairing, unsigned char public_key[ED25519
+ pairing_session_t *pairing_session_init(pairing_t *pairing);
+ void pairing_session_set_setup_status(pairing_session_t *session);
+ int pairing_session_check_handshake_status(pairing_session_t *session);
++bool pairing_session_is_verified(pairing_session_t *session);
++bool pairing_session_is_pin_paired(pairing_session_t *session);
+ int pairing_session_handshake(pairing_session_t *session, const unsigned char ecdh_key[X25519_KEY_SIZE],
+                               const unsigned char ed_key[ED25519_KEY_SIZE]);
+ int pairing_session_get_public_key(pairing_session_t *session, unsigned char ecdh_key[X25519_KEY_SIZE]);
+diff --git a/lib/raop_handlers.h b/lib/raop_handlers.h
+index 8947906..1991d2d 100644
+--- a/lib/raop_handlers.h
++++ b/lib/raop_handlers.h
+@@ -479,6 +479,9 @@ raop_handler_pairverify(raop_conn_t *conn,
+         } else {
+             return;
+         }
++    } else if (raop->use_pin && !pairing_session_is_pin_paired(conn->session)) {
++        /* a plain /pair-setup (no pin) must not let an unregistered client skip the pin */
++        register_check = true;
+     }
+     unsigned char public_key[X25519_KEY_SIZE];
+     unsigned char signature[PAIRING_SIG_SIZE];
+@@ -622,6 +625,16 @@ raop_handler_authorize(raop_conn_t *conn, http_request_t *request,
+         int len = 0;
+         const char *password = raop->callbacks.passwd(raop->callbacks.cls, &len);
+         // len = -1 means use a random password for this connection; len = 0 means no password
++        // len = -2: pin mode. A client that completed pair-verify was authenticated by its pin pairing (or is in the
++        // register); others (classic RAOP clients, which cannot pin-pair) get a random per-session password (as -1)
++        if (len == -2) {
++            if (pairing_session_is_verified(conn->session)) {
++                conn->authenticated = true;
++                return true;
++            }
++            len = -1;
++            password = NULL;
++        }
+         if (len == -1 && raop->random_pw && raop->auth_fail_count >= MAX_PW_ATTEMPTS) {
+             // change random_pw after MAX_PW_ATTEMPTS  failed authentication attempts
+             logger_log(raop->logger, LOGGER_INFO, "Too many authentication failures: generate new random password");

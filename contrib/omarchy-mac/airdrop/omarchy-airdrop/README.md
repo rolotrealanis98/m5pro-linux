@@ -50,13 +50,24 @@ sender). Work log and evidence: `/Volumes/m5pro/bench/requests/airdrop-14-usersp
 - `omarchy-airdrop airplay on [--minutes N] | off | toggle | status [--json]`; menu Trigger > AirDrop > AirPlay
   receiver / Stop AirPlay receiver; the bar panel and a key (`../omarchy-airdrop-ui`). On the iPhone or Mac: Control
   Center > Screen Mirroring (or the AirPlay audio menu) > "m5pro Linux". The first time a device connects it asks for a
-  code: a notification shows it ("AirPlay code"); the device is then remembered (UxPlay's register file). It turns
-  itself off after 30 minutes without a sender (`--minutes`, `airplay_idle_minutes`), and on suspend, lid close and
-  Wi-Fi off, like AirDrop's receive window.
-- Needs UxPlay: `sudo ./install-uxplay.sh --user NAME` builds the AUR package `uxplay` (FDH2/UxPlay 1.73.7, GPLv3;
-  not vendored) with makepkg and installs it, plus gst-plugins-bad (`v4l2slh264dec`/`v4l2slh265dec`: the AVD
-  hardware decoder, picked by decodebin at rank primary+1) and gst-plugin-va. Video goes to a native Wayland window
-  (`waylandsink`, Hyprland class `uxplay`), sound to PipeWire.
+  code: a notification shows it ("AirPlay code"); the device is then remembered (UxPlay's register file; the Mac
+  remembers the code too and connects without asking from then on). While a sender mirrors, a notification "<sender>
+  is mirroring to this Mac" stays up with a Stop button (turns the receiver off; the note goes when the stream ends).
+  It turns itself off after 30 minutes without a sender (`--minutes`, `airplay_idle_minutes`), and on suspend, lid
+  close and Wi-Fi off, like AirDrop's receive window.
+- **Security choice: the code stays on (`airplay_pin=random`, the default).** Peer-to-peer AirPlay has no network to
+  trust: any Apple device in Wi-Fi range can find the receiver while it is on. A Mac cannot even use AWDL without it:
+  macOS 27.3 offers AWDL only to receivers that do legacy pairing (feature bit 27) and then always pairs with a code
+  (with `airplay_pin=off` it says "No Infrastructure or AWDL or NAN transports are available", airplay-22). So: a code
+  for each new sender (shown on this Mac), paired senders remembered, the receiver on only while wanted (idle off,
+  `--minutes`), a visible "is mirroring" note with Stop. `airplay_pin=off` is for the LAN only.
+- Needs UxPlay master: `sudo ./install-uxplay.sh --user NAME` builds the AUR package `uxplay-git` (FDH2/UxPlay 1.74,
+  GPLv3; not vendored) with `patches/uxplay-pin-mode.diff` and avahi's dns_sd, and installs it, plus gst-plugins-bad
+  (`v4l2slh264dec`/`v4l2slh265dec`: the AVD hardware decoder, picked by decodebin at rank primary+1) and
+  gst-plugin-va. The 1.73.7 release (`--release`) rejects macOS 27's 20-byte SRP proof; unpatched master crashes in
+  SETUP right after a successful PIN pairing (FDH2/UxPlay issue 646). The patch also closes a PIN bypass (a plain
+  `/pair-setup` skipped the register check) and keeps the TXT records for `/info` when avahi is off. Video goes to a
+  native Wayland window (`waylandsink`, Hyprland class `uxplay`), sound to PipeWire.
 - How an Apple sender finds a peer-to-peer receiver (measured on the Studio, macOS 27.3, airplay-20): with the AirPlay
   picker open, its AirPlay browser (AirPlayXPCHelper) runs in "Detailed" mode: it advertises BLE "AirPlay Source"
   (Apple type 0x0A, flags 0x13 = ActivateNAN + ActivateAWDLNormal + HasAuthTag, plus an auth tag) and browses
@@ -174,23 +185,20 @@ Probe backend (kernel 7.3.0-g7826295d7ff0):
   above. 10/10 Studio -> MacBook in a row (1 KB, 400 KB and 5 MB text, a 2.3 MB noise JPEG, a folder; twice each,
   mako and CLI accept): sha256 identical, `/Upload` answered at most 0.01 s after the last data on the MacBook and
   0.24 s after the Studio sent it (its awdl0 capture), 4 of them without a terminator.
-- Unit tests: `python3 -m unittest discover -s tests` (74 tests; 2 Linux-only).
+- Unit tests: `python3 -m unittest discover -s tests` (107 tests; 2 Linux-only).
 - End-to-end procedure: `tests/e2e-studio.sh recv N [mako|cli] [WAIT] [text|1k|5m|photo|folder]`, `recv-cancel N`,
   `recv-stop N off|suspend`, `send N [BYTES]`, run on the Studio.
 
 ## Open issues
 
-- **Peer-to-peer AirPlay from a macOS 27.3 sender stops at PIN pairing (UxPlay).** The AWDL side works on the
-  `wip/j716s-awdl-daily4` kernel (airplay-21, 2026-12-07): the Studio connects over awdl0, follows our channel
-  sequence and we follow its RealTimeGroup one; the pair-setup round trips take 4-60 ms (were 26 s). Then:
-  UxPlay 1.73.7 (AUR) rejects the Mac's 20-byte SRP proof ("Client Authentication Failure (client_proof_len 20
-  invalid)"; upstream master takes 20, `install-uxplay.sh --git`); with UxPlay master (1.74, r1568) PIN steps 1-3
-  pass on the receiver but the Mac rejects our M6 answer: AirPlayXPCHelper "Pair-setup PIN state 106 failed: -4308"
-  (CommonCrypto kCCUnspecifiedError: the GCM tag of the encrypted server key did not verify; macOS's own receiver
-  code encrypts it with the AES-IV + 2 as UxPlay does, so the difference is elsewhere). UxPlay master also announces
-  itself on the LAN with its own mDNS, which `airplay_lan=no` cannot stop. The AUR 1.73.7 stays installed. Without a
-  PIN (`airplay_pin=off`) the Mac uses the LAN path instead and mirrors (UxPlay master). Record:
-  `requests/airdrop-21-airplay-kernel.md`.
+- **Peer-to-peer AirPlay from a Mac works (airplay-22, 2026-12-07)**: Mac Studio (macOS 27.3, Wi-Fi off) -> MacBook
+  over awdl0 only, kernel `wip/j716s-awdl-daily4`, patched UxPlay master: first pairing with the code, later ones from
+  the register; 4K mirroring at 27-30 fps, Studio screen -> decoded frame on the MacBook 154-215 ms (median ~205 ms),
+  AirPlay audio plays, wlan0 0 % loss, AirDrop 24-37 MB/s alongside. Open: if this Mac loses its register
+  (`~/.config/omarchy-airdrop/airplay.register`), a Mac that paired before sends its remembered code, pairing fails
+  ("The password is incorrect") and typing the new code into that password dialog did not help in the test; remove
+  the receiver's saved AirPlay password on the Mac (Keychain Access) or set `airplay_pin` to the old code once.
+  The owner's iPhone is not tested yet. Records: `requests/airdrop-21-airplay-kernel.md`, `airdrop-22-airplay-e2e.md`.
 
 - AWDL datapath on the probe kernel: Studio -> MacBook uploads sometimes lost the end of the TCP stream (no more data,
   no FIN on an established awdl0 connection), and once the Studio's upload connect timed out (`NWError 60`). The

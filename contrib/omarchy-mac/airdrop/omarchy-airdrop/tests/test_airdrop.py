@@ -1542,6 +1542,51 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(self.answers, [{"cmd": "answer", "id": "Aabc", "accept": True}])
         self.assertEqual(self.dismissed, [])
 
+    def test_mirroring_notification_stop_turns_airplay_off(self):
+        """A sender starts mirroring: one persistent "is mirroring" note per sender and stream; its Stop turns AirPlay
+        off; the note goes when the stream ends."""
+        notes, shown = [FakeNotification("50"), FakeNotification("51")], []
+
+        def notify(summary, body, actions=(), timeout=None, **kw):
+            if actions:
+                shown.append((body, actions, timeout))
+                return notes[len(shown) - 1]
+        self.a.notify = notify
+        ev = {"event": "airplay_client", "client": {"name": "Studio", "model": "Mac14,14", "deviceid": "22:A8"}}
+        self.a.on_airplay_client(ev)
+        self.a.on_airplay_client(ev)                   # the same sender's next connection: no second note
+        self.assertEqual(shown, [("“Studio” is mirroring to this Mac.", [("stop", "Stop")], 0)])
+        self.assertTrue(wait_for(lambda: self.a.mirroring.get("22:A8", [None])[0] == "50"))
+        notes[0].answered("stop")
+        self.assertTrue(wait_for(lambda: self.answers == [{"cmd": "airplay", "on": False}]))
+        self.a.airplay = "on"
+        self.a.on_airplay_state({"mode": "on", "status": "streaming", "name": "m5pro Linux"})
+        self.a.on_airplay_state({"mode": "off", "status": "off", "name": "m5pro Linux"})   # stream and receiver end
+        self.assertIn("50", [c[-1] for c in self.dismissed])                               # the note was taken down
+        self.a.on_airplay_client(ev)                   # a new stream: a new note
+        self.assertEqual(len(shown), 2)
+        notes[1].answered("")                          # dismissed: AirPlay stays on
+        time.sleep(0.2)
+        self.assertEqual(self.answers, [{"cmd": "airplay", "on": False}])
+
+    def test_mirroring_note_of_a_connection_that_never_streamed_is_replaced(self):
+        notes, shown = [FakeNotification("60"), FakeNotification("61")], []
+
+        def notify(summary, body, actions=(), **kw):
+            if actions:
+                shown.append(body)
+                return notes[len(shown) - 1]
+        self.a.notify = notify
+        ev = {"event": "airplay_client", "client": {"name": "Studio", "deviceid": "22:A8"}}
+        self.a.on_airplay_state({"mode": "on", "status": "ready", "name": "m5pro Linux"})
+        self.a.on_airplay_client(ev)                   # connected, dropped before it streamed
+        self.assertTrue(wait_for(lambda: self.a.mirroring.get("22:A8", [None])[0] == "60"))
+        self.a.mirroring["22:A8"][1] -= agent.AIRPLAY_CLIENT_SAME + 1
+        self.a.on_airplay_client(ev)                   # a later stream: old note down, a new one up
+        self.assertEqual(len(shown), 2)
+        self.assertIn("60", [c[-1] for c in self.dismissed])
+        for n in notes:
+            n.answered("")
 
 if __name__ == "__main__":
     unittest.main()
