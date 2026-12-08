@@ -1,0 +1,15 @@
+# omarchy-mac thunderbolt-bridge: any thunderbolt* interface becomes a port of "Thunderbolt Bridge" (several at once).
+[connection]
+id=Thunderbolt Bridge port
+uuid=8f4e2a5c-3b1d-4c6e-9a7f-1d2b3c4e5f61
+type=ethernet
+autoconnect=true
+autoconnect-priority=50
+multi-connect=3
+controller=tbbridge0
+port-type=bridge
+
+[match]
+interface-name=thunderbolt*
+
+[ethernet]

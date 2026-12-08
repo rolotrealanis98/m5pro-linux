@@ -1,0 +1,5 @@
+  // Thunderbolt Bridge (m5pro-linux contrib/omarchy-mac/thunderbolt-bridge): network to a Mac over a Thunderbolt cable,
+  // like macOS's Thunderbolt Bridge. Row shows a check mark while the bridge is on.
+  "setup.thunderbolt-bridge": {"icon":"󰒍","label":"Thunderbolt Bridge","aliases":["thunderbolt","tb bridge","thunderbolt network"],"description":"Network to a Mac over a Thunderbolt cable"},
+  "setup.thunderbolt-bridge.toggle": {"icon":"󰒍","label":"Turn on or off","description":"Checked while the bridge is on","checked":"omarchy-thunderbolt-bridge is-on","action":"omarchy-thunderbolt-bridge toggle"},
+  "setup.thunderbolt-bridge.status": {"icon":"󰋽","label":"Status","description":"Address, connected Macs, link speed per port","action":"omarchy-launch-floating-terminal-with-presentation omarchy-thunderbolt-bridge status"}

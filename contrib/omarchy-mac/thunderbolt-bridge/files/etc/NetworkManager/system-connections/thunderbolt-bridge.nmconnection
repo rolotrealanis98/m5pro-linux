@@ -1,0 +1,28 @@
+# omarchy-mac thunderbolt-bridge: macOS's "Thunderbolt Bridge" (bridge0) for Linux. Every Thunderbolt network link
+# (thunderbolt0, thunderbolt1, ...) joins it through "Thunderbolt Bridge port". Address 172.31.99.7/24 next to the
+# Macs' (Ultra .6, M2 Studio .5); change it with `omarchy-thunderbolt-bridge address`. It never takes the default route.
+[connection]
+id=Thunderbolt Bridge
+uuid=8f4e2a5c-3b1d-4c6e-9a7f-1d2b3c4e5f60
+type=bridge
+interface-name=tbbridge0
+autoconnect=true
+autoconnect-ports=1
+
+[ethernet]
+cloned-mac-address=stable
+
+[bridge]
+stp=false
+forward-delay=0
+
+[ipv4]
+method=manual
+address1=172.31.99.7/24
+never-default=true
+ignore-auto-dns=true
+may-fail=true
+
+[ipv6]
+method=link-local
+addr-gen-mode=stable-privacy
