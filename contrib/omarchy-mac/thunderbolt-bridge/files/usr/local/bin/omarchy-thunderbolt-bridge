@@ -6,10 +6,18 @@
 #   omarchy-thunderbolt-bridge address A.B.C.D/NN|dhcp|link-local
 #                                                 the bridge's IPv4 address (default 172.31.99.7/24); never a default route
 set -uo pipefail
-CON="Thunderbolt Bridge"; BR=tbbridge0
+CON="Thunderbolt Bridge"; PORT="Thunderbolt Bridge port"; BR=tbbridge0
 SYS=${TBB_SYS:-/sys}
 
 usage() { sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+# off stays off: a new Thunderbolt link would otherwise autoconnect the port profile and with it the bridge.
+bridge_on() {
+  nmcli con mod "$CON" connection.autoconnect yes && nmcli con mod "$PORT" connection.autoconnect yes && nmcli con up "$CON"
+}
+bridge_off() {
+  nmcli con mod "$CON" connection.autoconnect no; nmcli con mod "$PORT" connection.autoconnect no
+  if is_on; then nmcli con down "$CON"; fi
+}
 is_on() { [ "$(nmcli -g GENERAL.STATE con show "$CON" 2>/dev/null)" = activated ]; }
 
 # The J716s's (T6050) three USB-C ports by their Thunderbolt controller (ACIO) address; others show the address.
@@ -78,9 +86,9 @@ cmd_status() {
 
 case ${1:-status} in
   status) cmd_status;;
-  on) nmcli con up "$CON";;
-  off) nmcli con down "$CON";;
-  toggle) if is_on; then nmcli con down "$CON"; else nmcli con up "$CON"; fi;;
+  on) bridge_on;;
+  off) bridge_off;;
+  toggle) if is_on; then bridge_off; else bridge_on; fi;;
   is-on) is_on;;
   address) shift; cmd_address "${1:-}";;
   -h|--help|help) usage;;

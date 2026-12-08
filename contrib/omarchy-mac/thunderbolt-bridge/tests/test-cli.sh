@@ -85,6 +85,14 @@ setup; "$CLI" toggle >/dev/null 2>&1; has "$(cat "$LOG")" "con up Thunderbolt Br
 setup; echo on > "$STATE"; "$CLI" toggle >/dev/null 2>&1; has "$(cat "$LOG")" "con down Thunderbolt Bridge" && ok "toggle: on -> down" || bad "toggle: on -> down" "$(cat "$LOG")"
 setup; "$CLI" is-on; [ $? = 1 ] && echo on > "$STATE" && "$CLI" is-on && ok "is-on: exit status" || bad "is-on: exit status"
 
+# 7b. off stays off: neither profile autoconnects again until on
+setup; echo on > "$STATE"; "$CLI" off >/dev/null 2>&1; c=$(cat "$LOG")
+has "$c" "con mod Thunderbolt Bridge connection.autoconnect no" && has "$c" "con mod Thunderbolt Bridge port connection.autoconnect no" \
+  && has "$c" "con down Thunderbolt Bridge" && ok "off: autoconnect off on both profiles" || bad "off: autoconnect off on both profiles" "$c"
+setup; "$CLI" on >/dev/null 2>&1; c=$(cat "$LOG")
+has "$c" "con mod Thunderbolt Bridge connection.autoconnect yes" && has "$c" "con mod Thunderbolt Bridge port connection.autoconnect yes" \
+  && has "$c" "con up Thunderbolt Bridge" && ok "on: autoconnect on both profiles" || bad "on: autoconnect on both profiles" "$c"
+
 # 9. unknown command
 setup; "$CLI" frobnicate >/dev/null 2>&1; [ $? = 2 ] && ok "unknown command: exit 2" || bad "unknown command: exit 2"
 
