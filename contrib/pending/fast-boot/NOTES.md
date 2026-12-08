@@ -95,3 +95,33 @@ First boot: primary slot, 18 CPUs, systemd feeding `/dev/watchdog0` (1 min), sta
 18.25 s, Hyprland 21.86 s, lock screen 23.64 s. Rollback stage 1: `rollback-boot-ab-920ed202.bin` on the stub (`/Volumes/Omarchy/m1n1/`),
 in `~/Work/m1n1/stage1/` on the MacBook's macOS and in `/Volumes/m5pro/bench/fast-boot/stage1/xfer/`; the macOS backup of what was enrolled
 before is `~/Work/m1n1/stage1/rollback-installed-20261123.bin` (920ed202...).
+
+## v8 (2026-12-08): Thunderbolt and USB Ethernet recovery link
+
+Why: the J716s's left-back port stops being the USB tether gadget once it becomes a Thunderbolt host port
+(`docs/superpowers/specs/2026-12-08-thunderbolt-all-ports-design.md`). The initramfs's dropbear then needs another link
+when the root does not mount: `thunderbolt0` to a Mac (172.31.99.7/24, the M5 Ultra is .6) and USB Ethernet (r8152,
+built in, DHCP). Built by `mk-initramfs-v8.py` from v7 for ONE kernel release (the modules are that release's).
+
+Failure modes, written before the code; each one must leave init carrying on exactly as v7 does:
+
+| Failure | What v8 does |
+|---|---|
+| `uname -r` is not the release the modules came from (v8 packed with another kernel) | logs `modules are for R, kernel is K`, loads nothing; r8152 (built in) still gets DHCP |
+| a module file missing, or `insmod` fails (signature, symbol) | logs the module and the error, stops loading the rest of the Thunderbolt chain, carries on |
+| no partner on any port, so no `thunderbolt*` interface | looks for 300 s, then exits; boot never waits for it (it runs in the background) |
+| the interface is not called `thunderbolt0` (two Macs, a renamed device) | the first `thunderbolt*` interface to appear gets the address (one address per host); the others are left alone |
+| address left on the link after `switch_root` (NetworkManager would then see a configured interface) | init kills the script and flushes the addresses of `thunderbolt*` and the r8152 interfaces next to `killall dropbear` |
+| delay to a normal boot | none: the script starts after dropbear, in the background; `switch_root` does not wait for it |
+| `usb-gadget-net` fails (no UDC once the tether is gone) | already harmless in v7 (`qrun`, no `set -e`); v8 keeps that line unchanged |
+| `udhcpc` absent from busybox | logs `no udhcpc`, the link stays without an address; Thunderbolt is unaffected |
+
+E2E 2026-12-08, kernel 7.3.0-g702730baf1d7 (daily4 + the SN201202x fixes), the Ultra on the right port:
+- normal boot (`tbnet1-a-20261208-34516182.bin`): up in 78 s on the primary slot; the three modules loaded at 1.3 s;
+  `stopped; addresses removed from:` (no interface had appeared yet) before `switch_root`; NetworkManager then
+  configured `thunderbolt0` itself.
+- no root (`tbnet1-a-noroot-20261208-b44d4976.bin`, `m5.root=PARTUUID=00000000-... m5.wdt_diag=180`): the modules at
+  1.3 s, `thunderbolt0 up with 172.31.99.7/24` at 32 s; from the Ultra `ping` 5/5 and port 22 open 76 s after the
+  reboot command, dropbear reached through the Ultra (`ssh -J m5 root@172.31.99.7`). The first version gave the link
+  30 s and ran `udhcpc` in the foreground (each r8152 interface without a DHCP server held the loop ~3 s): the address
+  came on the last pass. Hence 300 s and `udhcpc &`.

@@ -1,0 +1,70 @@
+#!/bin/busybox sh
+# m5-recovery-net (initramfs v8): a recovery link for the initramfs's dropbear, now that the J716s's left-back port
+# can be a Thunderbolt host port instead of the USB tether gadget. Started in the background by init right after
+# dropbear; `m5-recovery-net stop` (init, just before switch_root) ends it and removes what it configured.
+#   - loads thunderbolt, thunderbolt_apple and thunderbolt_net if they were packed for this kernel release;
+#   - for 300 s (a Mac re-links its Thunderbolt Bridge ~30 s after the reboot): the first thunderbolt* interface gets 172.31.99.7/24 (the Mac on the other end is 172.31.99.6),
+#     every r8152 interface (USB Ethernet, built in) gets DHCP.
+# It never stops init: every failure is logged to the kernel log and skipped.
+BB=/bin/busybox
+REL=@REL@
+MODULES="@MODULES@"
+ADDR=172.31.99.7/24
+STATE=/tmp/m5-recovery-net
+log() { echo "<5>m5-recovery-net: $*" > /dev/kmsg 2>/dev/null; }
+
+if [ "$1" = stop ]; then
+    [ -f $STATE.pid ] && kill "$($BB cat $STATE.pid)" 2>/dev/null
+    $BB killall udhcpc 2>/dev/null
+    for n in $($BB cat $STATE.ifs 2>/dev/null); do $BB ip addr flush dev "$n" 2>/dev/null; done
+    log "stopped; addresses removed from:$($BB cat $STATE.ifs 2>/dev/null | $BB tr '\n' ' ')"
+    exit 0
+fi
+
+echo $$ > $STATE.pid
+: > $STATE.ifs
+K=$($BB uname -r)
+if [ "$K" != "$REL" ]; then
+    log "modules are for $REL, kernel is $K: Thunderbolt not loaded"
+else
+    for m in $MODULES; do
+        if $BB grep -q "^$m " /proc/modules; then
+            log "$m already loaded"
+        elif $BB insmod "/lib/modules/$REL/$m.ko" 2> $STATE.err; then
+            log "loaded $m"
+        else
+            log "insmod $m failed: $($BB cat $STATE.err); Thunderbolt not loaded"
+            break
+        fi
+    done
+fi
+
+TB= ; ETH=" " ; i=0
+while [ $i -lt 300 ]; do
+    for d in /sys/class/net/*; do
+        n=${d##*/}
+        case "$n" in
+        thunderbolt*)
+            if [ -z "$TB" ] && $BB ip addr add $ADDR dev "$n" && $BB ip link set "$n" up; then
+                TB=$n; echo "$n" >> $STATE.ifs; log "$n up with $ADDR"
+            fi ;;
+        esac
+        drv=$($BB readlink "$d/device/driver" 2>/dev/null)
+        case "$ETH" in *" $n "*) drv= ;; esac
+        if [ "${drv##*/}" = r8152 ]; then
+            ETH="$ETH$n "; echo "$n" >> $STATE.ifs
+            $BB ip link set "$n" up
+            if [ -x /sbin/udhcpc ]; then
+                # In the background: a first try without a server would hold up the Thunderbolt link
+                /sbin/udhcpc -b -q -i "$n" > /dev/null 2>&1 &
+                log "$n (USB Ethernet): DHCP started"
+            else
+                log "$n (USB Ethernet): no udhcpc, no address"
+            fi
+        fi
+    done
+    $BB sleep 1
+    i=$((i + 1))
+done
+[ -z "$TB" ] && log "no Thunderbolt network link in 300 s"
+exit 0
